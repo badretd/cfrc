@@ -1,8 +1,11 @@
 #pragma once
 
+#include "cfrc/rating.hpp"
+
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace cfrc {
 
@@ -14,6 +17,14 @@ public:
 /// Fetches the current rating for `handle` from the Codeforces API.
 /// Returns std::nullopt when the user exists but is unrated.
 std::optional<int> fetch_user_rating(
+    const std::string& api_url,
+    const std::string& handle,
+    int timeout_seconds,
+    int retries
+);
+
+/// Fetches the full rated contest history for `handle`, sorted chronologically.
+std::vector<RatingChange> fetch_rating_history(
     const std::string& api_url,
     const std::string& handle,
     int timeout_seconds,

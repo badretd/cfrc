@@ -7,6 +7,9 @@ namespace cfrc {
 
 struct GlobalOptions {
   bool verbose = false;
+  bool quiet = false;
+  bool json = false;
+  bool no_color = false;
   mutable std::string config_path;
 
   /// Lazily resolves and loads the config, caching the result.
@@ -29,4 +32,5 @@ private:
 };
 
 void setup_init_command(CLI::App& app, const GlobalOptions& global_opts);
+void setup_rating_command(CLI::App& app, const GlobalOptions& global_opts);
 } // namespace cfrc

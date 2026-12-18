@@ -1,9 +1,154 @@
 #include "cfrc/commands.hpp"
+#include "cfrc/chart.hpp"
 #include "cfrc/codeforces.hpp"
-#include <filesystem>
+#include "cfrc/rating.hpp"
+
+#include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
+#include <filesystem>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
+
 namespace cfrc {
+
+namespace {
+
+constexpr const char* kAnsiGreen = "\x1b[32m";
+constexpr const char* kAnsiRed = "\x1b[31m";
+constexpr const char* kAnsiBold = "\x1b[1m";
+constexpr const char* kAnsiDim = "\x1b[2m";
+constexpr const char* kAnsiReset = "\x1b[0m";
+
+std::string format_delta(int delta) {
+  if (delta > 0) {
+    return "+" + std::to_string(delta);
+  }
+  return std::to_string(delta);
+}
+
+std::string pad_right(std::string value, std::size_t width) {
+  if (value.size() < width) {
+    value.append(width - value.size(), ' ');
+  }
+  return value;
+}
+
+std::string pad_left(std::string value, std::size_t width) {
+  if (value.size() < width) {
+    value.insert(0, width - value.size(), ' ');
+  }
+  return value;
+}
+
+std::string truncate_text(std::string value, std::size_t width) {
+  if (value.size() <= width) {
+    return value;
+  }
+  if (width <= 3) {
+    return value.substr(0, width);
+  }
+  return value.substr(0, width - 3) + "...";
+}
+
+std::string colorize(const std::string& text, const char* color, bool enabled) {
+  if (!enabled) {
+    return text;
+  }
+  return std::string(color) + text + kAnsiReset;
+}
+
+std::string colorize_delta(int delta, bool enabled) {
+  if (!enabled || delta == 0) {
+    return format_delta(delta);
+  }
+  return colorize(format_delta(delta), delta > 0 ? kAnsiGreen : kAnsiRed, true);
+}
+
+void print_rating_table(const std::vector<RatingChange>& contests, bool use_color) {
+  if (contests.empty()) {
+    return;
+  }
+
+  const int width = std::clamp(terminal_width(80), 60, 140);
+  const int contest_width = std::clamp(width - 42, 20, 60);
+
+  const std::string header =
+      pad_right("Date", 10) + "  " +
+      pad_right("Contest", static_cast<std::size_t>(contest_width)) + "  " +
+      pad_left("Rank", 6) + "  " +
+      pad_left("Delta", 7) + "  " +
+      pad_left("Rating", 7);
+  std::cout << colorize(header, kAnsiBold, use_color) << '\n';
+  std::cout << std::string(10, '-') << "  "
+            << std::string(static_cast<std::size_t>(contest_width), '-') << "  "
+            << std::string(6, '-') << "  "
+            << std::string(7, '-') << "  "
+            << std::string(7, '-') << '\n';
+
+  for (const auto& contest : contests) {
+    const std::string date = format_contest_date(contest.update_time_seconds);
+    const std::string name = truncate_text(contest.contest_name, static_cast<std::size_t>(contest_width));
+    const std::string rank = std::to_string(contest.rank);
+    const std::string rating = std::to_string(contest.new_rating);
+    const std::string delta_plain = pad_left(format_delta(contest.delta()), 7);
+    const std::string delta_colored = colorize(
+        delta_plain,
+        contest.delta() > 0 ? kAnsiGreen : kAnsiRed,
+        use_color && contest.delta() != 0
+    );
+
+    std::cout << pad_right(date, 10) << "  "
+              << pad_right(name, static_cast<std::size_t>(contest_width)) << "  "
+              << pad_left(rank, 6) << "  "
+              << delta_colored << "  "
+              << pad_left(rating, 7) << '\n';
+  }
+}
+
+void print_rating_summary(const std::string& handle, const RatingStats& stats, bool use_color) {
+  std::cout << colorize("Handle", kAnsiBold, use_color) << ": " << handle << '\n';
+  std::cout << colorize("Rating", kAnsiBold, use_color) << ": " << stats.current_rating
+            << "  (max " << stats.max_rating << ", min " << stats.min_rating << ")\n";
+  std::cout << colorize("Contests", kAnsiBold, use_color) << ": " << stats.contest_count
+            << "  |  Best: " << colorize_delta(stats.best_delta, use_color)
+            << "  |  Worst: " << colorize_delta(stats.worst_delta, use_color) << '\n';
+}
+
+nlohmann::json rating_history_to_json(
+    const std::string& handle,
+    const RatingStats& stats,
+    const std::vector<RatingChange>& contests
+) {
+  nlohmann::json output;
+  output["handle"] = handle;
+  output["current_rating"] = stats.current_rating;
+  output["max_rating"] = stats.max_rating;
+  output["min_rating"] = stats.min_rating;
+  output["contest_count"] = stats.contest_count;
+  output["best_delta"] = stats.best_delta;
+  output["worst_delta"] = stats.worst_delta;
+  output["contests"] = nlohmann::json::array();
+  for (const auto& contest : contests) {
+    output["contests"].push_back({
+      {"contest_id", contest.contest_id},
+      {"contest_name", contest.contest_name},
+      {"rank", contest.rank},
+      {"date", format_contest_date(contest.update_time_seconds)},
+      {"timestamp", contest.update_time_seconds},
+      {"old_rating", contest.old_rating},
+      {"new_rating", contest.new_rating},
+      {"delta", contest.delta()},
+    });
+  }
+  return output;
+}
+
+} // namespace
 
 void setup_init_command(CLI::App& app, const GlobalOptions& global_opts) {
   struct InitOptions {
@@ -67,4 +212,78 @@ void setup_init_command(CLI::App& app, const GlobalOptions& global_opts) {
     }
   });
 }
+
+void setup_rating_command(CLI::App& app, const GlobalOptions& global_opts) {
+  struct RatingOptions {
+    std::string handle;
+    int last = 20;
+    bool table_only = false;
+    bool ascii = false;
+  };
+  auto opts = std::make_shared<RatingOptions>();
+
+  auto* sub = app.add_subcommand("rating", "Show rating history graph and contest table");
+  sub->fallthrough();
+  sub->add_option("-u,--handle", opts->handle, "Codeforces handle (defaults to config)");
+  sub->add_option("-n,--last", opts->last, "Show last N contests (0 = all)")->check(CLI::NonNegativeNumber);
+  sub->add_flag("--table", opts->table_only, "Show table only (no graph)");
+  sub->add_flag("--ascii", opts->ascii, "Use ASCII chart instead of Unicode Braille");
+
+  sub->callback([opts, &global_opts]() {
+    const Config& cfg = global_opts.get_config();
+    const std::string handle = !opts->handle.empty()
+      ? opts->handle
+      : cfg.handle.value_or("");
+
+    if (handle.empty()) {
+      throw ConfigError(
+        "No Codeforces handle configured. Run `cfrc init -u <handle>` or pass --handle."
+      );
+    }
+
+    spdlog::info("Fetching rating history for '{}'", handle);
+    const auto history = fetch_rating_history(
+      cfg.api_url,
+      handle,
+      cfg.api_timeout_seconds,
+      cfg.api_retries
+    );
+    const auto stats = compute_rating_stats(history);
+    const auto shown = tail_history(
+      history,
+      opts->last > 0 ? static_cast<std::size_t>(opts->last) : 0
+    );
+
+    if (global_opts.json) {
+      std::cout << rating_history_to_json(handle, stats, shown).dump(2) << '\n';
+      return;
+    }
+
+    if (history.empty()) {
+      std::cout << "No rated contests found for '" << handle << "'.\n";
+      return;
+    }
+
+    const bool use_color = !global_opts.no_color && stdout_is_tty();
+    print_rating_summary(handle, stats, use_color);
+
+    if (!opts->table_only) {
+      std::cout << '\n';
+      RatingGraphOptions graph_options;
+      graph_options.width = terminal_width(80);
+      graph_options.height = 12;
+      graph_options.ascii = opts->ascii;
+      graph_options.color = use_color;
+      for (const auto& line : render_rating_graph(shown, graph_options)) {
+        std::cout << line << '\n';
+      }
+    }
+
+    if (!shown.empty()) {
+      std::cout << '\n';
+      print_rating_table(shown, use_color);
+    }
+  });
+}
+
 } // namespace cfrc

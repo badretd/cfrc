@@ -44,13 +44,22 @@ FetchContent_Declare(
     GIT_TAG        v3.4.0
 )
 
-FetchContent_MakeAvailable(cli11 spdlog Catch2 tomlplusplus json)
+FetchContent_Declare(
+    ftxui
+    GIT_REPOSITORY https://github.com/ArthurSonzogni/FTXUI.git
+    GIT_TAG        v5.0.0
+    GIT_SHALLOW    TRUE
+)
+
+FetchContent_MakeAvailable(cli11 spdlog Catch2 tomlplusplus json ftxui)
 
 add_library(cfrc_core STATIC
     src/app.cpp
+    src/chart.cpp
     src/commands.cpp
     src/config.cpp
     src/codeforces.cpp
+    src/rating.cpp
 )
 target_include_directories(cfrc_core PUBLIC include)
 target_link_libraries(cfrc_core PUBLIC CLI11::CLI11 spdlog::spdlog cpr::cpr nlohmann_json::nlohmann_json tomlplusplus::tomlplusplus)

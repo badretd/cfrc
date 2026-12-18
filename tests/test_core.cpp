@@ -1,13 +1,19 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "cfrc/app.hpp"
+#include "cfrc/chart.hpp"
 #include "cfrc/codeforces.hpp"
 #include "cfrc/config.hpp"
+#include "cfrc/rating.hpp"
+
+#include <nlohmann/json.hpp>
 
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -150,6 +156,14 @@ private:
     std::thread thread_;
 };
 #endif
+
+struct CoutCapture {
+    std::ostringstream stream;
+    std::streambuf* old = nullptr;
+
+    CoutCapture() : old(std::cout.rdbuf(stream.rdbuf())) {}
+    ~CoutCapture() { std::cout.rdbuf(old); }
+};
 
 } // namespace
 
@@ -313,6 +327,120 @@ TEST_CASE("Invalid TOML and invalid values throw ConfigError", "[config]") {
         REQUIRE_THROWS_AS(cfrc::ConfigManager::load(dir.path / "missing.toml"), cfrc::ConfigError);
     }
 }
+
+TEST_CASE("Rating history stats, tail and dates", "[rating]") {
+    const std::vector<cfrc::RatingChange> history = {
+        {1, "Round 1", 100, 1600000000, 1500, 1600},
+        {2, "Round 2", 50, 1601000000, 1600, 1540},
+        {3, "Round 3", 20, 1602000000, 1540, 1700},
+    };
+
+    const auto stats = cfrc::compute_rating_stats(history);
+    REQUIRE(stats.contest_count == 3);
+    REQUIRE(stats.current_rating == 1700);
+    REQUIRE(stats.min_rating == 1540);
+    REQUIRE(stats.max_rating == 1700);
+    REQUIRE(stats.best_delta == 160);
+    REQUIRE(stats.worst_delta == -60);
+
+    const auto last_two = cfrc::tail_history(history, 2);
+    REQUIRE(last_two.size() == 2);
+    REQUIRE(last_two.front().contest_id == 2);
+    REQUIRE(last_two.back().contest_id == 3);
+    REQUIRE(cfrc::tail_history(history, 0).size() == 3);
+
+    REQUIRE(cfrc::format_contest_date(1600000000) == "2020-09-13");
+    REQUIRE(cfrc::format_contest_date(0) == "-");
+}
+
+TEST_CASE("Rating graph renders Unicode, ASCII and empty history", "[rating]") {
+    const std::vector<cfrc::RatingChange> history = {
+        {1, "Round 1", 100, 1600000000, 1500, 1600},
+        {2, "Round 2", 50, 1601000000, 1600, 1540},
+        {3, "Round 3", 20, 1602000000, 1540, 1700},
+    };
+
+    cfrc::RatingGraphOptions options;
+    options.width = 60;
+    options.height = 8;
+
+    const auto braille = cfrc::render_rating_graph(history, options);
+    REQUIRE(braille.size() >= 9);
+    std::string braille_joined;
+    for (const auto& line : braille) {
+        braille_joined += line;
+        braille_joined += '\n';
+    }
+    REQUIRE(braille_joined.find("1750") != std::string::npos);
+    REQUIRE(braille_joined.find("2020-09-13") != std::string::npos);
+
+    options.ascii = true;
+    const auto ascii = cfrc::render_rating_graph(history, options);
+    std::string ascii_joined;
+    for (const auto& line : ascii) {
+        ascii_joined += line;
+        ascii_joined += '\n';
+    }
+    REQUIRE(ascii_joined.find('*') != std::string::npos);
+
+    const auto empty = cfrc::render_rating_graph({}, options);
+    REQUIRE(empty.size() == 1);
+    REQUIRE(empty.front().find("No rating history") != std::string::npos);
+}
+
+#ifndef _WIN32
+TEST_CASE("Codeforces rating history is parsed, sorted and rendered as JSON", "[rating][cli]") {
+    TempDir dir;
+    clear_override_env();
+    MockCodeforcesServer server;
+    const auto path = dir.path / "config.toml";
+    write_file(path, "[api]\nurl = \"" + server.url() + "\"\ntimeout_seconds = 5\nretries = 0\n[user]\nhandle = \"tourist\"\n");
+    server.start(R"({
+        "status": "OK",
+        "result": [
+            {"contestId": 2, "contestName": "Second", "handle": "tourist", "rank": 5,
+             "ratingUpdateTimeSeconds": 1601000000, "oldRating": 1600, "newRating": 1540},
+            {"contestId": 1, "contestName": "First", "handle": "tourist", "rank": 1,
+             "ratingUpdateTimeSeconds": 1600000000, "oldRating": 1500, "newRating": 1600},
+            {"contestId": 3, "contestName": "Third", "handle": "tourist", "rank": 2,
+             "ratingUpdateTimeSeconds": 1602000000, "oldRating": 1540, "newRating": 1700}
+        ]
+    })");
+
+    const auto history = cfrc::fetch_rating_history(server.url(), "tourist", 5, 0);
+    REQUIRE(history.size() == 3);
+    REQUIRE(history[0].contest_id == 1);
+    REQUIRE(history[1].contest_id == 2);
+    REQUIRE(history[2].contest_id == 3);
+    REQUIRE(history[2].delta() == 160);
+
+    MockCodeforcesServer cli_server;
+    write_file(path, "[api]\nurl = \"" + cli_server.url() + "\"\ntimeout_seconds = 5\nretries = 0\n[user]\nhandle = \"tourist\"\n");
+    cli_server.start(R"({"status":"OK","result":[
+        {"contestId":1,"contestName":"First","handle":"tourist","rank":1,
+         "ratingUpdateTimeSeconds":1600000000,"oldRating":1500,"newRating":1600}
+    ]})");
+
+    std::string output;
+    {
+        CoutCapture capture;
+        std::vector<std::string> args = {"cfrc", "-c", path.string(), "--json", "rating", "--table"};
+        std::vector<char*> argv;
+        argv.reserve(args.size());
+        for (auto& arg : args) {
+            argv.push_back(arg.data());
+        }
+        REQUIRE(cfrc::run_app(static_cast<int>(argv.size()), argv.data()) == 0);
+        output = capture.stream.str();
+    }
+
+    const auto parsed = nlohmann::json::parse(output);
+    REQUIRE(parsed["handle"] == "tourist");
+    REQUIRE(parsed["current_rating"] == 1600);
+    REQUIRE(parsed["contests"].size() == 1);
+    REQUIRE(parsed["contests"][0]["delta"] == 100);
+}
+#endif
 
 TEST_CASE("Config path resolution honors custom path and environment", "[config]") {
     clear_override_env();
