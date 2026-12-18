@@ -3,6 +3,7 @@
 #include "cfrc/codeforces.hpp"
 #include "cfrc/rating.hpp"
 #include "cfrc/rating_service.hpp"
+#include "cfrc/sync_service.hpp"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -286,6 +287,68 @@ void setup_rating_command(CLI::App& app, const GlobalOptions& global_opts) {
       std::cout << '\n';
       print_rating_table(shown, use_color);
     }
+  });
+}
+
+void setup_sync_command(CLI::App& app, const GlobalOptions& global_opts) {
+  struct SyncCliOptions {
+    std::string handle;
+    bool force = false;
+  };
+  auto opts = std::make_shared<SyncCliOptions>();
+
+  auto* sub = app.add_subcommand("sync", "Sync problemset and submissions from Codeforces");
+  sub->fallthrough();
+  sub->add_option("-u,--handle", opts->handle, "Codeforces handle (defaults to config)");
+  sub->add_flag("-f,--force", opts->force, "Ignore cache and refresh from Codeforces");
+
+  sub->callback([opts, &global_opts]() {
+    const Config& cfg = global_opts.get_config();
+    const std::string handle = !opts->handle.empty()
+      ? opts->handle
+      : cfg.handle.value_or("");
+
+    if (handle.empty()) {
+      throw ConfigError(
+        "No Codeforces handle configured. Run `cfrc init -u <handle>` or pass --handle."
+      );
+    }
+
+    SyncOptions sync_options;
+    sync_options.force = opts->force;
+    const auto result = sync_codeforces_data(cfg, handle, sync_options);
+
+    auto source_text = [](bool from_cache, bool stale) {
+      if (!from_cache) {
+        return std::string("live");
+      }
+      return stale ? std::string("stale cache") : std::string("cache");
+    };
+
+    if (global_opts.json) {
+      nlohmann::json output;
+      output["handle"] = handle;
+      output["problems"] = {
+        {"count", result.problem_count},
+        {"from_cache", result.problems_from_cache},
+        {"stale", result.problems_stale},
+        {"fetched_at", result.problems_fetched_at},
+      };
+      output["submissions"] = {
+        {"count", result.submission_count},
+        {"from_cache", result.submissions_from_cache},
+        {"stale", result.submissions_stale},
+        {"fetched_at", result.submissions_fetched_at},
+      };
+      std::cout << output.dump(2) << '\n';
+      return;
+    }
+
+    std::cout << "Handle: " << handle << '\n';
+    std::cout << "Problems: " << result.problem_count << " ("
+              << source_text(result.problems_from_cache, result.problems_stale) << ")\n";
+    std::cout << "Submissions: " << result.submission_count << " ("
+              << source_text(result.submissions_from_cache, result.submissions_stale) << ")\n";
   });
 }
 

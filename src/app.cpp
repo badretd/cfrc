@@ -52,6 +52,7 @@ int run_app(int argc, char** argv) {
 
     setup_init_command(app, global_opts);
     setup_rating_command(app, global_opts);
+    setup_sync_command(app, global_opts);
     setup_tui_command(app, global_opts);
 
     CLI11_PARSE(app, argc, argv);

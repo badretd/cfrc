@@ -235,4 +235,150 @@ std::vector<RatingChange> fetch_rating_history(
     return history;
 }
 
+std::vector<Problem> fetch_problemset(
+    const std::string& api_url,
+    int timeout_seconds,
+    int retries
+) {
+    const std::string context = "problem catalog";
+    const auto data = codeforces_get(
+        api_url,
+        "problemset.problems",
+        {},
+        timeout_seconds,
+        retries,
+        context
+    );
+
+    if (!data["result"].is_object()) {
+        throw CodeforcesApiError("Codeforces API returned an invalid problem catalog");
+    }
+    const auto& result = data["result"];
+    if (!result.contains("problems") || !result["problems"].is_array()) {
+        throw CodeforcesApiError("Codeforces API problem catalog is missing 'problems'");
+    }
+
+    std::vector<Problem> problems;
+    problems.reserve(result["problems"].size());
+    for (const auto& item : result["problems"]) {
+        if (!item.is_object()) {
+            throw CodeforcesApiError("Codeforces API returned an invalid problem record");
+        }
+        Problem problem;
+        problem.contest_id = required_int(item, "contestId", context);
+        problem.index = required_string(item, "index", context);
+        problem.name = required_string(item, "name", context);
+
+        if (item.contains("rating") && !item["rating"].is_null()) {
+            if (!item["rating"].is_number_integer()) {
+                throw CodeforcesApiError("Codeforces API returned a non-integer problem rating");
+            }
+            problem.rating = item["rating"].get<int>();
+        }
+
+        if (item.contains("tags")) {
+            if (!item["tags"].is_array()) {
+                throw CodeforcesApiError("Codeforces API returned invalid problem tags");
+            }
+            for (const auto& tag : item["tags"]) {
+                if (!tag.is_string()) {
+                    throw CodeforcesApiError("Codeforces API returned a non-string problem tag");
+                }
+                problem.tags.push_back(tag.get<std::string>());
+            }
+        }
+
+        problems.push_back(std::move(problem));
+    }
+
+    return problems;
+}
+
+std::vector<Submission> fetch_user_submissions(
+    const std::string& api_url,
+    const std::string& handle,
+    int timeout_seconds,
+    int retries
+) {
+    if (handle.empty()) {
+        throw CodeforcesApiError("Cannot fetch Codeforces submissions: handle is empty");
+    }
+
+    constexpr int kPageSize = 10000;
+    constexpr int kMaxPages = 20;
+    const std::string context = "submissions for '" + handle + "'";
+
+    std::vector<Submission> submissions;
+    for (int page = 0; page < kMaxPages; ++page) {
+        const int from = page * kPageSize + 1;
+        const auto data = codeforces_get(
+            api_url,
+            "user.status",
+            {
+                {"handle", handle},
+                {"from", std::to_string(from)},
+                {"count", std::to_string(kPageSize)},
+            },
+            timeout_seconds,
+            retries,
+            context
+        );
+
+        if (!data["result"].is_array()) {
+            throw CodeforcesApiError(
+                "Codeforces API returned an invalid submission list for handle '" + handle + "'"
+            );
+        }
+
+        const auto& page_items = data["result"];
+        for (const auto& item : page_items) {
+            if (!item.is_object()) {
+                throw CodeforcesApiError(
+                    "Codeforces API returned an invalid submission for handle '" + handle + "'"
+                );
+            }
+            if (!item.contains("problem") || !item["problem"].is_object()) {
+                throw CodeforcesApiError(
+                    "Codeforces API submission is missing problem data for handle '" + handle + "'"
+                );
+            }
+            const auto& problem = item["problem"];
+
+            Submission submission;
+            submission.id = required_int(item, "id", context);
+            submission.creation_time_seconds = required_int64(item, "creationTimeSeconds", context);
+
+            if (problem.contains("contestId") && problem["contestId"].is_number_integer()) {
+                submission.contest_id = problem["contestId"].get<int>();
+            } else if (item.contains("contestId") && item["contestId"].is_number_integer()) {
+                submission.contest_id = item["contestId"].get<int>();
+            } else {
+                throw CodeforcesApiError("Codeforces API submission is missing contestId");
+            }
+
+            submission.problem_index = required_string(problem, "index", context);
+            if (item.contains("verdict") && item["verdict"].is_string()) {
+                submission.verdict = item["verdict"].get<std::string>();
+            } else {
+                submission.verdict = "UNKNOWN";
+            }
+            submissions.push_back(std::move(submission));
+        }
+
+        if (page_items.size() < static_cast<std::size_t>(kPageSize)) {
+            break;
+        }
+    }
+
+    std::sort(submissions.begin(), submissions.end(),
+        [](const Submission& lhs, const Submission& rhs) {
+            if (lhs.creation_time_seconds != rhs.creation_time_seconds) {
+                return lhs.creation_time_seconds < rhs.creation_time_seconds;
+            }
+            return lhs.id < rhs.id;
+        });
+
+    return submissions;
+}
+
 } // namespace cfrc

@@ -3,6 +3,7 @@
 #include "cfrc/cache.hpp"
 #include "cfrc/chart.hpp"
 #include "cfrc/rating_service.hpp"
+#include "cfrc/sync_service.hpp"
 
 #include <ftxui/component/component.hpp>
 #include <ftxui/component/event.hpp>
@@ -472,9 +473,16 @@ void start_refresh(
     shared->worker = std::thread([shared, cfg, handle, screen]() {
         try {
             auto result = load_rating_history(cfg, handle, true);
+            std::string sync_error;
+            try {
+                (void)sync_codeforces_data(cfg, handle, SyncOptions{true});
+            } catch (const std::exception& err) {
+                sync_error = err.what();
+            }
             std::lock_guard<std::mutex> lock(shared->mutex);
             shared->result = std::move(result);
             shared->has_data = true;
+            shared->error = std::move(sync_error);
             shared->loading = false;
         } catch (const std::exception& err) {
             std::lock_guard<std::mutex> lock(shared->mutex);

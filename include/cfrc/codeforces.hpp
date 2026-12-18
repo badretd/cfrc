@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cfrc/data.hpp"
 #include "cfrc/rating.hpp"
 
 #include <optional>
@@ -25,6 +26,21 @@ std::optional<int> fetch_user_rating(
 
 /// Fetches the full rated contest history for `handle`, sorted chronologically.
 std::vector<RatingChange> fetch_rating_history(
+    const std::string& api_url,
+    const std::string& handle,
+    int timeout_seconds,
+    int retries
+);
+
+/// Fetches the full Codeforces problem catalog.
+std::vector<Problem> fetch_problemset(
+    const std::string& api_url,
+    int timeout_seconds,
+    int retries
+);
+
+/// Fetches all submissions for `handle`, sorted oldest-first.
+std::vector<Submission> fetch_user_submissions(
     const std::string& api_url,
     const std::string& handle,
     int timeout_seconds,

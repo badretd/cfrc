@@ -60,12 +60,15 @@ add_library(cfrc_core STATIC
     src/commands.cpp
     src/config.cpp
     src/codeforces.cpp
+    src/database.cpp
     src/rating.cpp
     src/rating_service.cpp
+    src/sync_service.cpp
     src/tui.cpp
 )
+find_package(SQLite3 REQUIRED)
 target_include_directories(cfrc_core PUBLIC include)
-target_link_libraries(cfrc_core PUBLIC CLI11::CLI11 spdlog::spdlog cpr::cpr nlohmann_json::nlohmann_json tomlplusplus::tomlplusplus ftxui::screen ftxui::dom ftxui::component)
+target_link_libraries(cfrc_core PUBLIC CLI11::CLI11 spdlog::spdlog cpr::cpr nlohmann_json::nlohmann_json tomlplusplus::tomlplusplus ftxui::screen ftxui::dom ftxui::component SQLite3::SQLite3)
 
 add_executable(cfrc src/main.cpp)
 target_link_libraries(cfrc PRIVATE cfrc_core)
