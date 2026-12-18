@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: 2026 Imran <log8ka@proton.me>
+# SPDX-License-Identifier: Apache-2.0
+version = 1
+
+SPDX-PackageName = "cfrc"
+SPDX-PackageSupplier = "Imran <log8ka@proton.me>"
+
+[[annotations]]
+path = "LICENSE"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 Imran <log8ka@proton.me>"
+SPDX-License-Identifier = "Apache-2.0"

@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Imran <log8ka@proton.me>
+# SPDX-License-Identifier: Apache-2.0
 cmake_minimum_required(VERSION 3.20)
 project(cfrc VERSION 0.1.0 LANGUAGES CXX)
 
@@ -106,6 +108,11 @@ target_link_libraries(cfrc_ui PRIVATE
 
 add_executable(cfrc src/main.cpp)
 target_link_libraries(cfrc PRIVATE cfrc_ui)
+
+include(GNUInstallDirs)
+install(TARGETS cfrc RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES README.md LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR})
+install(DIRECTORY docs/ DESTINATION ${CMAKE_INSTALL_DOCDIR})
 
 enable_testing()
 add_executable(unit_tests

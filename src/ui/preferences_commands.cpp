@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 Imran <log8ka@proton.me>
+// SPDX-License-Identifier: Apache-2.0
 #include "cfrc/ui/commands.hpp"
 
 #include "cfrc/domain/preferences.hpp"

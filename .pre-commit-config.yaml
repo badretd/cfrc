@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: 2026 Imran <log8ka@proton.me>
+# SPDX-License-Identifier: Apache-2.0
+repos:
+  - repo: local
+    hooks:
+      - id: spdx-headers
+        name: Check SPDX license headers
+        entry: python3 scripts/check_spdx_headers.py
+        language: system
+        pass_filenames: false
+  - repo: https://github.com/fsfe/reuse-tool
+    rev: v5.0.2
+    hooks:
+      - id: reuse
