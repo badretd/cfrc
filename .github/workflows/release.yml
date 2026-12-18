@@ -19,8 +19,6 @@ jobs:
         include:
           - os: ubuntu-latest
             name: linux-x86_64
-          - os: macos-latest
-            name: macos-arm64
           - os: windows-latest
             name: windows-x86_64
 
@@ -36,10 +34,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build g++ libsqlite3-dev libssl-dev
-
-      - name: Install macOS dependencies
-        if: runner.os == 'macOS'
-        run: brew install ninja sqlite
 
       - name: Configure Unix
         if: runner.os != 'Windows'

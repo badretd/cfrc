@@ -14,6 +14,9 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
+#include <cmath>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -157,6 +160,148 @@ TEST_CASE("Recommendation engine enforces topic diversity", "[recommendation][en
     REQUIRE(recommendations[0].problem.tags == std::vector<std::string>{"dp"});
     REQUIRE(recommendations[1].problem.tags == std::vector<std::string>{"math"});
     REQUIRE(recommendations[1].breakdown.diversity_penalty > 0.0);
+}
+
+TEST_CASE("High success rate on easier problems keeps topic skill anchored", "[recommendation][profile]") {
+    std::vector<cfrc::Problem> problems;
+    std::vector<cfrc::Submission> submissions;
+    std::vector<cfrc::RatingChange> history = {
+        {10, "Round", 1, 1500, 1620, 1600},
+    };
+
+    for (int i = 0; i < 200; ++i) {
+        const int rating = 900 + (i % 4) * 100;
+        problems.push_back({1000 + i, "A", "Easy " + std::to_string(i), rating, {"dp", "greedy", "math"}, 100});
+        submissions.push_back({1000 + i, 1000 + i, "A", "OK", 100 + i * 100});
+    }
+
+    const auto profile = cfrc::build_user_profile(
+        "MinValgen",
+        history,
+        submissions,
+        problems,
+        std::nullopt
+    );
+
+    REQUIRE(profile.rating == 1600);
+    for (const auto& tag : {"dp", "greedy", "math"}) {
+        const auto it = profile.tags.find(tag);
+        REQUIRE(it != profile.tags.end());
+        REQUIRE(it->second.attempts == 200);
+        REQUIRE(it->second.solved == 200);
+        REQUIRE(it->second.skill >= static_cast<double>(profile.rating) - 150.0);
+        REQUIRE(it->second.skill <= static_cast<double>(profile.rating) + 150.0);
+    }
+}
+
+TEST_CASE("Rating 1600 profile does not get median recommendations above 2000", "[recommendation][engine]") {
+    std::vector<cfrc::Problem> history_problems;
+    std::vector<cfrc::Submission> submissions;
+    std::vector<cfrc::RatingChange> history = {
+        {10, "Round", 1, 1500, 1620, 1600},
+    };
+    for (int i = 161; i < 361; ++i) {
+        history_problems.push_back({i, "A", "Warmup " + std::to_string(i), 1000, {"dp", "greedy", "math"}, 100});
+        submissions.push_back({i, i, "A", "OK", 100 + i * 100});
+    }
+
+    const auto profile = cfrc::build_user_profile(
+        "MinValgen",
+        history,
+        submissions,
+        history_problems,
+        std::nullopt
+    );
+
+    std::vector<cfrc::Problem> catalog;
+    for (int rating = 1200; rating <= 2600; rating += 100) {
+        for (int variant = 0; variant < 6; ++variant) {
+            catalog.push_back({
+                10000 + rating + variant,
+                "A",
+                "Candidate " + std::to_string(rating) + "-" + std::to_string(variant),
+                rating,
+                {"dp", "greedy", "math"},
+                100 + variant
+            });
+        }
+    }
+
+    cfrc::RecommendationFilters filters;
+    filters.limit = 10;
+    const auto recommendations = cfrc::recommend_problems(catalog, profile, filters, 1000000);
+    REQUIRE(recommendations.size() == 10);
+
+    std::vector<int> ratings;
+    ratings.reserve(recommendations.size());
+    for (const auto& rec : recommendations) {
+        REQUIRE(rec.problem.rating.has_value());
+        ratings.push_back(*rec.problem.rating);
+        REQUIRE(rec.predicted_solve_probability >= 0.20);
+        REQUIRE(rec.predicted_solve_probability <= 0.70);
+    }
+    std::sort(ratings.begin(), ratings.end());
+    const double median = (ratings[4] + ratings[5]) / 2.0;
+    REQUIRE(median < 2000.0);
+}
+
+TEST_CASE("Tourist-like profile mixes tagged and untagged problems with diversity", "[recommendation][engine]") {
+    cfrc::UserProfile profile;
+    profile.handle = "tourist";
+    profile.rating = 3408;
+    profile.tags["dp"] = cfrc::TopicSkill{"dp", 4500.0, 0.95, 50, 50, 1000};
+    profile.tags["math"] = cfrc::TopicSkill{"math", 4400.0, 0.95, 50, 50, 1000};
+    profile.tags["graphs"] = cfrc::TopicSkill{"graphs", 4300.0, 0.95, 50, 50, 1000};
+    profile.tags["greedy"] = cfrc::TopicSkill{"greedy", 4200.0, 0.95, 50, 50, 1000};
+
+    std::vector<cfrc::Problem> problems;
+    for (int i = 0; i < 20; ++i) {
+        problems.push_back({
+            20000 + i,
+            "A",
+            "Untagged " + std::to_string(i),
+            3500,
+            {},
+            200000
+        });
+    }
+    const std::vector<std::string> tags = {"dp", "math", "graphs", "greedy"};
+    for (int i = 0; i < 16; ++i) {
+        problems.push_back({
+            21000 + i,
+            "A",
+            "Tagged " + std::to_string(i),
+            3500,
+            {tags[static_cast<std::size_t>(i) % tags.size()]},
+            50
+        });
+    }
+
+    cfrc::RecommendationFilters filters;
+    filters.limit = 10;
+    const auto recommendations = cfrc::recommend_problems(problems, profile, filters, 1000000);
+    REQUIRE(recommendations.size() == 10);
+
+    int untagged_count = 0;
+    int tagged_count = 0;
+    std::set<std::vector<std::string>> distinct_tag_sets;
+    std::set<int> distinct_probability_buckets;
+    for (const auto& rec : recommendations) {
+        if (rec.problem.tags.empty()) {
+            ++untagged_count;
+        } else {
+            ++tagged_count;
+            distinct_tag_sets.insert(rec.problem.tags);
+        }
+        distinct_probability_buckets.insert(
+            static_cast<int>(std::lround(rec.predicted_solve_probability * 1000.0))
+        );
+    }
+
+    REQUIRE(tagged_count >= 4);
+    REQUIRE(untagged_count <= 6);
+    REQUIRE(distinct_tag_sets.size() >= 3);
+    REQUIRE(distinct_probability_buckets.size() >= 2);
 }
 
 TEST_CASE("recommend command uses cached SQLite data and emits JSON", "[cli][recommendation]") {

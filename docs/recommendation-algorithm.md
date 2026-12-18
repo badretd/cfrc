@@ -93,12 +93,20 @@ skill(tag) = profile.rating
 confidence(tag) = 0
 ```
 
-Attempted problems with a rating are processed chronologically by last attempt time. For each problem outcome and each of its tags:
+Attempted problems with a rating are processed chronologically by last attempt time. Topic skill is anchored to the user's current Codeforces rating so that self-selected practice cannot drift indefinitely away from the real level. For each problem outcome and each of its tags:
 
 ```text
+age = latest_attempt_time - problem.last_attempt_time
+w = 0.5 ^ (age / (180 days))
+
 p = sigmoid((skill(tag) - problem.rating) / 300)
-skill(tag) += 0.35 * (outcome - p) * 300
-skill(tag) = clamp(skill(tag), 0, 4500)
+informativeness = 4 * p * (1 - p)
+
+offset = skill(tag) - profile.rating
+offset += 0.10 * w * informativeness * (outcome - p) * 300
+offset *= (1 - 0.08 * w)
+offset = clamp(offset, -250, 250)
+skill(tag) = clamp(profile.rating + offset, 0, 4500)
 confidence(tag) = attempts / (attempts + 5)
 ```
 
@@ -107,7 +115,11 @@ Where:
 - `outcome = 1` for solved
 - `outcome = 0` for attempted but unsolved
 
-This is a lightweight online logistic update. Sparse topics stay close to the global rating and have low confidence; frequently practiced topics adapt more strongly.
+The update addresses three sources of miscalibration:
+
+- **Recency**: observations older than the most recent attempt are down-weighted with a 180-day half-life, so stale practice does not dominate the current estimate.
+- **Selection bias**: the logistic gradient is multiplied by `4 * p * (1 - p)` (Fisher-information damping). Solving a problem far below the current skill is nearly uninformative and barely changes the estimate.
+- **Anchoring**: every observation shrinks the topic offset toward the raw Codeforces rating, and the offset is bounded to `±250`. Sparse or heavily-practiced topics therefore stay near the real rating; only repeated informative outcomes near the user's level can move a topic meaningfully.
 
 ## Candidate filtering
 
@@ -125,12 +137,16 @@ Tag matching is case-insensitive and preserves internal spaces (e.g. `binary sea
 
 ## Solve probability
 
-For a problem, the effective skill is a confidence-weighted blend of global rating and topic skills:
+For a problem, the effective skill is the global rating adjusted by a bounded, confidence-weighted average of its topic offsets:
 
 ```text
-weighted_skill = (profile.rating * 1 + Σ(tag_skill * tag_confidence))
-                 / (1 + Σ(tag_confidence))
+bounded_skill(tag) = clamp(tag_skill, profile.rating - 250, profile.rating + 250)
+topic_offset = Σ((bounded_skill(tag) - profile.rating) * tag_confidence)
+effective_skill = profile.rating
+                  + clamp(topic_offset / (2.0 + Σ(tag_confidence)), -200, 200)
 ```
+
+The global rating has a fixed prior weight of `2.0`, so adding more tags cannot outvote the real rating, and each tag and the final blend are bounded. Untagged problems have no topic offsets and therefore fall back directly to `profile.rating`.
 
 Predicted solve probability:
 
@@ -242,10 +258,14 @@ The top results should not be near-duplicates. Selection uses greedy MMR-style r
 Similarity between two problems:
 
 ```text
-similarity = 0.65 * tag_jaccard
+tag_similarity = 1.0 if both problems have no tags
+                 else tag_jaccard (0.0 if only one has tags)
+similarity = 0.65 * tag_similarity
            + 0.25 * max(0, 1 - |rating_a - rating_b| / 400)
            + 0.10 * (same_contest ? 1 : 0)
 ```
+
+Treating two untagged problems as belonging to the same bucket prevents untagged problems with identical ratings and scores from monopolizing the top results; after the first untagged pick, subsequent untagged candidates receive a substantial diversity penalty relative to tagged problems.
 
 For each selection step, every remaining candidate receives:
 
@@ -283,7 +303,7 @@ Every recommendation batch can be recorded in `recommendation_history` in SQLite
 
 ## Known limitations and future work
 
-- Topic skill estimates are heuristic online updates, not a trained ranking model.
+- Topic skill estimates are anchored online updates, not a trained ranking model.
 - The scaling constants and weights are fixed and tuned for sensible defaults.
 - Cold-start users without rating history default to `1200`.
 - Offline backtesting/calibration metrics are not yet automated.

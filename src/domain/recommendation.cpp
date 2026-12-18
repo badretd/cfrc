@@ -28,6 +28,11 @@ constexpr double kFeedbackBoostWeight = 0.10;
 constexpr double kFatigueWeight = 0.08;
 constexpr double kDiversityWeight = 0.22;
 constexpr double kFatigueWindowDays = 3.0;
+// Topic skills are bounded offsets around the global rating. The global rating
+// keeps a fixed pseudo-confidence weight so several tags cannot outvote it.
+constexpr double kGlobalSkillPriorWeight = 2.0;
+constexpr double kMaxTopicSkillDeviation = 250.0;
+constexpr double kMaxEffectiveSkillDeviation = 200.0;
 
 std::unordered_set<std::string> normalize_tags(const std::vector<std::string>& tags) {
     std::unordered_set<std::string> result;
@@ -54,7 +59,12 @@ double similarity(const Problem& lhs, const Problem& rhs) {
     const auto rhs_tags = normalize_tags(rhs.tags);
 
     double tag_similarity = 0.0;
-    if (!lhs_tags.empty() || !rhs_tags.empty()) {
+    if (lhs_tags.empty() && rhs_tags.empty()) {
+        // Two untagged problems are in the same undifferentiated bucket rather
+        // than being maximally diverse; otherwise untagged problems monopolize
+        // the top of the list.
+        tag_similarity = 1.0;
+    } else if (!lhs_tags.empty() || !rhs_tags.empty()) {
         std::size_t intersection = 0;
         for (const auto& tag : lhs_tags) {
             if (rhs_tags.contains(tag)) {
@@ -277,8 +287,8 @@ std::vector<Recommendation> recommend_problems(
             }
         }
 
-        double weighted_skill_sum = static_cast<double>(profile.rating);
-        double skill_weight = 1.0;
+        double weighted_offset_sum = 0.0;
+        double skill_weight = 0.0;
         double weakness = 0.0;
         double exploration = 0.0;
         double fatigue = 0.0;
@@ -304,7 +314,12 @@ std::vector<Recommendation> recommend_problems(
             }
             const auto& skill = skill_it->second;
             const double confidence = std::clamp(skill.confidence, 0.0, 1.0);
-            weighted_skill_sum += skill.skill * confidence;
+            const double bounded_skill = std::clamp(
+                skill.skill,
+                static_cast<double>(profile.rating) - kMaxTopicSkillDeviation,
+                static_cast<double>(profile.rating) + kMaxTopicSkillDeviation
+            );
+            weighted_offset_sum += (bounded_skill - static_cast<double>(profile.rating)) * confidence;
             skill_weight += confidence;
 
             const double gap = std::clamp(
@@ -324,7 +339,16 @@ std::vector<Recommendation> recommend_problems(
             }
         }
 
-        const double effective_skill = weighted_skill_sum / skill_weight;
+        double effective_skill = static_cast<double>(profile.rating);
+        if (skill_weight > 0.0) {
+            const double topic_offset = weighted_offset_sum /
+                (kGlobalSkillPriorWeight + skill_weight);
+            effective_skill += std::clamp(
+                topic_offset,
+                -kMaxEffectiveSkillDeviation,
+                kMaxEffectiveSkillDeviation
+            );
+        }
         const double predicted_probability = solve_probability(effective_skill, *problem.rating);
         const double target_offset = target_offset_count > 0
             ? target_offset_sum / static_cast<double>(target_offset_count)
