@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Imran <log8ka@proton.me>
 # SPDX-License-Identifier: Apache-2.0
-"""Verify that project files contain SPDX license headers."""
+"""Verify that source files contain SPDX license headers."""
 
 from __future__ import annotations
 
@@ -20,22 +20,14 @@ EXCLUDED_DIRS = {
     "_deps",
     ".cache",
 }
-EXCLUDED_FILES = {"LICENSE"}
-EXCLUDED_PREFIXES = ("LICENSES/",)
+SOURCE_SUFFIXES = {".hpp", ".h", ".cpp", ".cc", ".cxx", ".py"}
 
 
 def comment_style(path: pathlib.Path) -> str | None:
     suffix = path.suffix.lower()
-    name = path.name
-
     if suffix in {".hpp", ".h", ".cpp", ".cc", ".cxx"}:
         return "//"
-    if suffix == ".md":
-        return "html"
-    if suffix in {".py", ".yaml", ".yml", ".toml", ".txt"} or name in {
-        "CMakeLists.txt",
-        ".gitignore",
-    }:
+    if suffix == ".py":
         return "#"
     return None
 
@@ -43,14 +35,12 @@ def comment_style(path: pathlib.Path) -> str | None:
 def header_lines(style: str) -> list[str]:
     if style == "//":
         return [f"// {COPYRIGHT}", f"// {LICENSE}"]
-    if style == "html":
-        return [f"<!-- {COPYRIGHT} -->", f"<!-- {LICENSE} -->"]
     return [f"# {COPYRIGHT}", f"# {LICENSE}"]
 
 
 def check_file(path: pathlib.Path, root: pathlib.Path) -> bool:
     relative = path.relative_to(root).as_posix()
-    if relative in EXCLUDED_FILES or relative.startswith(EXCLUDED_PREFIXES):
+    if path.suffix.lower() not in SOURCE_SUFFIXES:
         return True
 
     style = comment_style(path)
@@ -90,7 +80,7 @@ def main() -> int:
             ok = False
 
     if ok:
-        print("All project files have valid SPDX headers.")
+        print("All source files have valid SPDX headers.")
     return 0 if ok else 1
 
 

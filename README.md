@@ -1,5 +1,3 @@
-<!-- SPDX-FileCopyrightText: 2026 Imran <log8ka@proton.me> -->
-<!-- SPDX-License-Identifier: Apache-2.0 -->
 # cfrc
 
 `cfrc` is a local-first Codeforces companion for the terminal. It tracks your rating history, caches the problem catalog and submissions in SQLite, recommends practice problems based on your history, and provides an interactive TUI so you only need the browser to read statements and submit solutions.
@@ -176,4 +174,4 @@ Cached data lives in the cache directory (`$XDG_CACHE_HOME/cfrc`, `~/.cache/cfrc
 
 ## License
 
-Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
+The source code in this repository is licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).

@@ -1,7 +1,5 @@
-# SPDX-FileCopyrightText: 2026 Imran <log8ka@proton.me>
-# SPDX-License-Identifier: Apache-2.0
 cmake_minimum_required(VERSION 3.20)
-project(cfrc VERSION 0.1.0 LANGUAGES CXX)
+project(cfrc VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -55,7 +53,34 @@ FetchContent_Declare(
 
 FetchContent_MakeAvailable(cli11 spdlog Catch2 tomlplusplus json ftxui)
 
-find_package(SQLite3 REQUIRED)
+find_package(SQLite3 QUIET)
+if(TARGET SQLite3::SQLite3)
+    set(CFRC_SQLITE3_TARGET SQLite3::SQLite3)
+elseif(TARGET SQLite::SQLite3)
+    set(CFRC_SQLITE3_TARGET SQLite::SQLite3)
+else()
+    FetchContent_Declare(
+        sqlite3
+        URL https://www.sqlite.org/2024/sqlite-amalgamation-3450100.zip
+        URL_HASH SHA256=5592243caf28b2cdef41e6ab58d25d653dfc53deded8450eb66072c929f030c4
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    FetchContent_MakeAvailable(sqlite3)
+    file(GLOB_RECURSE CFRC_SQLITE3_SOURCE "${sqlite3_SOURCE_DIR}/sqlite3.c")
+    if(NOT CFRC_SQLITE3_SOURCE)
+        message(FATAL_ERROR "SQLite3 amalgamation download did not contain sqlite3.c")
+    endif()
+    list(GET CFRC_SQLITE3_SOURCE 0 CFRC_SQLITE3_SOURCE_FILE)
+    get_filename_component(CFRC_SQLITE3_SOURCE_DIR "${CFRC_SQLITE3_SOURCE_FILE}" DIRECTORY)
+    add_library(cfrc_sqlite3 STATIC "${CFRC_SQLITE3_SOURCE_FILE}")
+    target_include_directories(cfrc_sqlite3 PUBLIC "${CFRC_SQLITE3_SOURCE_DIR}")
+    target_compile_definitions(cfrc_sqlite3 PRIVATE SQLITE_THREADSAFE=1)
+    target_compile_options(cfrc_sqlite3 PRIVATE
+        $<$<C_COMPILER_ID:GNU,Clang,AppleClang>:-O1>
+        $<$<C_COMPILER_ID:MSVC>:/O1>
+    )
+    set(CFRC_SQLITE3_TARGET cfrc_sqlite3)
+endif()
 
 add_library(cfrc_core STATIC
     src/domain/feedback.cpp
@@ -81,7 +106,7 @@ target_link_libraries(cfrc_core PUBLIC
     cpr::cpr
     nlohmann_json::nlohmann_json
     tomlplusplus::tomlplusplus
-    SQLite3::SQLite3
+    ${CFRC_SQLITE3_TARGET}
 )
 
 add_library(cfrc_ui STATIC

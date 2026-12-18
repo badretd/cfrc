@@ -1,5 +1,3 @@
-<!-- SPDX-FileCopyrightText: 2026 Imran <log8ka@proton.me> -->
-<!-- SPDX-License-Identifier: Apache-2.0 -->
 # Recommendation algorithm
 
 This document describes how `cfrc` turns Codeforces data into personalized problem recommendations.
