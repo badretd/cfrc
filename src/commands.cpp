@@ -2,6 +2,7 @@
 #include "cfrc/chart.hpp"
 #include "cfrc/codeforces.hpp"
 #include "cfrc/rating.hpp"
+#include "cfrc/rating_service.hpp"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -122,6 +123,7 @@ void print_rating_summary(const std::string& handle, const RatingStats& stats, b
 nlohmann::json rating_history_to_json(
     const std::string& handle,
     const RatingStats& stats,
+    const RatingHistoryResult& result,
     const std::vector<RatingChange>& contests
 ) {
   nlohmann::json output;
@@ -132,6 +134,9 @@ nlohmann::json rating_history_to_json(
   output["contest_count"] = stats.contest_count;
   output["best_delta"] = stats.best_delta;
   output["worst_delta"] = stats.worst_delta;
+  output["from_cache"] = result.from_cache;
+  output["stale"] = result.stale;
+  output["fetched_at"] = result.fetched_at;
   output["contests"] = nlohmann::json::array();
   for (const auto& contest : contests) {
     output["contests"].push_back({
@@ -219,6 +224,7 @@ void setup_rating_command(CLI::App& app, const GlobalOptions& global_opts) {
     int last = 20;
     bool table_only = false;
     bool ascii = false;
+    bool refresh = false;
   };
   auto opts = std::make_shared<RatingOptions>();
 
@@ -228,6 +234,7 @@ void setup_rating_command(CLI::App& app, const GlobalOptions& global_opts) {
   sub->add_option("-n,--last", opts->last, "Show last N contests (0 = all)")->check(CLI::NonNegativeNumber);
   sub->add_flag("--table", opts->table_only, "Show table only (no graph)");
   sub->add_flag("--ascii", opts->ascii, "Use ASCII chart instead of Unicode Braille");
+  sub->add_flag("--refresh", opts->refresh, "Ignore cache and refresh from Codeforces");
 
   sub->callback([opts, &global_opts]() {
     const Config& cfg = global_opts.get_config();
@@ -241,13 +248,9 @@ void setup_rating_command(CLI::App& app, const GlobalOptions& global_opts) {
       );
     }
 
-    spdlog::info("Fetching rating history for '{}'", handle);
-    const auto history = fetch_rating_history(
-      cfg.api_url,
-      handle,
-      cfg.api_timeout_seconds,
-      cfg.api_retries
-    );
+    spdlog::info("Loading rating history for '{}'", handle);
+    const auto result = load_rating_history(cfg, handle, opts->refresh);
+    const auto& history = result.contests;
     const auto stats = compute_rating_stats(history);
     const auto shown = tail_history(
       history,
@@ -255,7 +258,7 @@ void setup_rating_command(CLI::App& app, const GlobalOptions& global_opts) {
     );
 
     if (global_opts.json) {
-      std::cout << rating_history_to_json(handle, stats, shown).dump(2) << '\n';
+      std::cout << rating_history_to_json(handle, stats, result, shown).dump(2) << '\n';
       return;
     }
 

@@ -55,14 +55,17 @@ FetchContent_MakeAvailable(cli11 spdlog Catch2 tomlplusplus json ftxui)
 
 add_library(cfrc_core STATIC
     src/app.cpp
+    src/cache.cpp
     src/chart.cpp
     src/commands.cpp
     src/config.cpp
     src/codeforces.cpp
     src/rating.cpp
+    src/rating_service.cpp
+    src/tui.cpp
 )
 target_include_directories(cfrc_core PUBLIC include)
-target_link_libraries(cfrc_core PUBLIC CLI11::CLI11 spdlog::spdlog cpr::cpr nlohmann_json::nlohmann_json tomlplusplus::tomlplusplus)
+target_link_libraries(cfrc_core PUBLIC CLI11::CLI11 spdlog::spdlog cpr::cpr nlohmann_json::nlohmann_json tomlplusplus::tomlplusplus ftxui::screen ftxui::dom ftxui::component)
 
 add_executable(cfrc src/main.cpp)
 target_link_libraries(cfrc PRIVATE cfrc_core)

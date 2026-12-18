@@ -1,6 +1,7 @@
 #include "cfrc/app.hpp"
 #include "cfrc/commands.hpp"
 #include "cfrc/config.hpp"
+#include "cfrc/tui.hpp"
 #include <CLI/CLI.hpp>
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <spdlog/spdlog.h>
@@ -51,6 +52,7 @@ int run_app(int argc, char** argv) {
 
     setup_init_command(app, global_opts);
     setup_rating_command(app, global_opts);
+    setup_tui_command(app, global_opts);
 
     CLI11_PARSE(app, argc, argv);
     return 0;

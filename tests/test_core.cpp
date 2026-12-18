@@ -1,10 +1,12 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "cfrc/app.hpp"
+#include "cfrc/cache.hpp"
 #include "cfrc/chart.hpp"
 #include "cfrc/codeforces.hpp"
 #include "cfrc/config.hpp"
 #include "cfrc/rating.hpp"
+#include "cfrc/rating_service.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -81,12 +83,14 @@ void clear_override_env() {
     static ScopedEnv clear_tz("CFRC_TIMEZONE", nullptr);
     static ScopedEnv clear_timeout("CFRC_API_TIMEOUT", nullptr);
     static ScopedEnv clear_retries("CFRC_API_RETRIES", nullptr);
+    static ScopedEnv clear_cache_dir("CFRC_CACHE_DIR", nullptr);
     (void)clear_config;
     (void)clear_handle;
     (void)clear_api;
     (void)clear_tz;
     (void)clear_timeout;
     (void)clear_retries;
+    (void)clear_cache_dir;
 }
 
 void write_file(const fs::path& path, const std::string& content) {
@@ -392,6 +396,7 @@ TEST_CASE("Rating graph renders Unicode, ASCII and empty history", "[rating]") {
 TEST_CASE("Codeforces rating history is parsed, sorted and rendered as JSON", "[rating][cli]") {
     TempDir dir;
     clear_override_env();
+    ScopedEnv cache_dir("CFRC_CACHE_DIR", (dir.path / "cache").string().c_str());
     MockCodeforcesServer server;
     const auto path = dir.path / "config.toml";
     write_file(path, "[api]\nurl = \"" + server.url() + "\"\ntimeout_seconds = 5\nretries = 0\n[user]\nhandle = \"tourist\"\n");
@@ -437,8 +442,78 @@ TEST_CASE("Codeforces rating history is parsed, sorted and rendered as JSON", "[
     const auto parsed = nlohmann::json::parse(output);
     REQUIRE(parsed["handle"] == "tourist");
     REQUIRE(parsed["current_rating"] == 1600);
+    REQUIRE(parsed["from_cache"] == false);
     REQUIRE(parsed["contests"].size() == 1);
     REQUIRE(parsed["contests"][0]["delta"] == 100);
+    REQUIRE(fs::exists(cfrc::rating_cache_path("tourist", dir.path / "cache")));
+
+    // Second invocation should be served from the local cache without network.
+    std::string cached_output;
+    {
+        CoutCapture capture;
+        std::vector<std::string> args = {"cfrc", "-c", path.string(), "--json", "rating", "--table"};
+        std::vector<char*> argv;
+        argv.reserve(args.size());
+        for (auto& arg : args) {
+            argv.push_back(arg.data());
+        }
+        REQUIRE(cfrc::run_app(static_cast<int>(argv.size()), argv.data()) == 0);
+        cached_output = capture.stream.str();
+    }
+    const auto cached = nlohmann::json::parse(cached_output);
+    REQUIRE(cached["from_cache"] == true);
+    REQUIRE(cached["contests"].size() == 1);
+}
+
+TEST_CASE("Rating cache roundtrip, corruption and stale fallback", "[rating][cache]") {
+    TempDir dir;
+    clear_override_env();
+    const auto cache_dir = dir.path / "cache";
+
+    const std::vector<cfrc::RatingChange> history = {
+        {1, "Round 1", 100, 1600000000, 1500, 1600},
+        {2, "Round 2", 50, 1601000000, 1600, 1540},
+    };
+    const std::string api_url = "http://127.0.0.1:1";
+    const cfrc::RatingCacheEntry entry{"tourist", api_url, cfrc::unix_now(), history};
+    cfrc::save_rating_cache(entry, cache_dir);
+
+    const auto loaded = cfrc::load_rating_cache("tourist", cache_dir);
+    REQUIRE(loaded.has_value());
+    REQUIRE(loaded->handle == "tourist");
+    REQUIRE(loaded->api_url == api_url);
+    REQUIRE(loaded->contests == history);
+    REQUIRE(loaded->fetched_at == entry.fetched_at);
+    REQUIRE_FALSE(fs::exists(cfrc::rating_cache_path("tourist", cache_dir).string() + ".tmp"));
+
+    ScopedEnv scoped_cache("CFRC_CACHE_DIR", cache_dir.string().c_str());
+    cfrc::Config cfg;
+    cfg.api_url = api_url;
+    cfg.api_timeout_seconds = 1;
+    cfg.api_retries = 0;
+
+    // Fresh cache is used without hitting the network.
+    const auto fresh = cfrc::load_rating_history(cfg, "tourist", false, 3600);
+    REQUIRE(fresh.from_cache);
+    REQUIRE_FALSE(fresh.stale);
+    REQUIRE(fresh.contests == history);
+
+    // Forced refresh fails against unreachable API and returns stale cache.
+    const auto stale = cfrc::load_rating_history(cfg, "tourist", true, 3600);
+    REQUIRE(stale.from_cache);
+    REQUIRE(stale.stale);
+    REQUIRE(stale.contests == history);
+
+    // Corrupted cache is ignored and treated as missing.
+    const auto path = cfrc::rating_cache_path("tourist", cache_dir);
+    write_file(path, "{not valid json");
+    REQUIRE_FALSE(cfrc::load_rating_cache("tourist", cache_dir).has_value());
+
+    // Outdated cache format is ignored.
+    write_file(path, R"({"version":1,"handle":"tourist","fetched_at":1797595869,
+        "contests":[{"contest_id":1,"contest_name":"First","rank":1,"timestamp":1600000000,
+        "old_rating":1500,"new_rating":1600}]})");
+    REQUIRE_FALSE(cfrc::load_rating_cache("tourist", cache_dir).has_value());
 }
 #endif
 
