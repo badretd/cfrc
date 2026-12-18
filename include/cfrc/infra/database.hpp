@@ -102,6 +102,20 @@ public:
 
     void clear_feedback(const std::string& handle);
 
+    void clear_recommendation_history(const std::string& handle);
+    void delete_user_submissions(const std::string& handle);
+
+    /// Deletes submissions, feedback, recommendation history and sync state for a handle.
+    void delete_user_data(const std::string& handle);
+
+    /// Deletes all cached problems, submissions, feedback and history.
+    void clear_all_cache();
+
+    std::size_t count_problems() const;
+    std::size_t count_submissions(const std::string& handle) const;
+    std::size_t count_feedback(const std::string& handle) const;
+    std::size_t count_recommendation_history(const std::string& handle) const;
+
 private:
     struct Impl;
     Impl* impl_ = nullptr;

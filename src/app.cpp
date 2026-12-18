@@ -57,6 +57,7 @@ int run_app(int argc, char** argv) {
     setup_feedback_command(app, global_opts);
     setup_preferences_command(app, global_opts);
     setup_config_command(app, global_opts);
+    setup_data_command(app, global_opts);
     setup_tui_command(app, global_opts);
 
     CLI11_PARSE(app, argc, argv);

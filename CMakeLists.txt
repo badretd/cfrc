@@ -65,6 +65,7 @@ add_library(cfrc_core STATIC
     src/infra/config.cpp
     src/infra/database.cpp
     src/infra/env.cpp
+    src/services/data_service.cpp
     src/services/feedback_service.cpp
     src/services/profile_builder.cpp
     src/services/rating_service.cpp
@@ -82,13 +83,16 @@ target_link_libraries(cfrc_core PUBLIC
 
 add_library(cfrc_ui STATIC
     src/app.cpp
+    src/ui/browser.cpp
     src/ui/chart.cpp
     src/ui/commands.cpp
     src/ui/config_commands.cpp
+    src/ui/data_commands.cpp
     src/ui/feedback_commands.cpp
     src/ui/format.cpp
     src/ui/preferences_commands.cpp
     src/ui/tui.cpp
+    src/ui/tui_model.cpp
 )
 target_link_libraries(cfrc_ui PUBLIC cfrc_core CLI11::CLI11)
 target_link_libraries(cfrc_ui PRIVATE
@@ -107,10 +111,12 @@ add_executable(unit_tests
     tests/cache_test.cpp
     tests/cli_test.cpp
     tests/config_test.cpp
+    tests/data_test.cpp
     tests/feedback_test.cpp
     tests/rating_test.cpp
     tests/recommendation_test.cpp
     tests/sync_test.cpp
+    tests/tui_model_test.cpp
 )
 target_link_libraries(unit_tests PRIVATE cfrc_ui Catch2::Catch2WithMain)
 add_test(NAME CoreTests COMMAND unit_tests)

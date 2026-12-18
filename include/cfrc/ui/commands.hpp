@@ -38,4 +38,5 @@ void setup_recommend_command(CLI::App& app, const GlobalOptions& global_opts);
 void setup_feedback_command(CLI::App& app, const GlobalOptions& global_opts);
 void setup_preferences_command(CLI::App& app, const GlobalOptions& global_opts);
 void setup_config_command(CLI::App& app, const GlobalOptions& global_opts);
+void setup_data_command(CLI::App& app, const GlobalOptions& global_opts);
 } // namespace cfrc

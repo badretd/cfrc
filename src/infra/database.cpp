@@ -627,4 +627,108 @@ void CacheDatabase::clear_feedback(const std::string& handle) {
     statement.step();
 }
 
+void CacheDatabase::clear_recommendation_history(const std::string& handle) {
+    Statement statement(impl_->db, "DELETE FROM recommendation_history WHERE handle = ?;");
+    statement.bind(1, handle);
+    statement.step();
+}
+
+void CacheDatabase::delete_user_submissions(const std::string& handle) {
+    Transaction transaction(impl_->db);
+    {
+        Statement statement(impl_->db, "DELETE FROM submissions WHERE handle = ?;");
+        statement.bind(1, handle);
+        statement.step();
+    }
+    {
+        Statement statement(
+            impl_->db,
+            "DELETE FROM sync_state WHERE resource = 'submissions' AND scope = ?;"
+        );
+        statement.bind(1, handle);
+        statement.step();
+    }
+    transaction.commit();
+}
+
+void CacheDatabase::delete_user_data(const std::string& handle) {
+    Transaction transaction(impl_->db);
+    {
+        Statement statement(impl_->db, "DELETE FROM submissions WHERE handle = ?;");
+        statement.bind(1, handle);
+        statement.step();
+    }
+    {
+        Statement statement(impl_->db, "DELETE FROM feedback WHERE handle = ?;");
+        statement.bind(1, handle);
+        statement.step();
+    }
+    {
+        Statement statement(impl_->db, "DELETE FROM recommendation_history WHERE handle = ?;");
+        statement.bind(1, handle);
+        statement.step();
+    }
+    {
+        Statement statement(
+            impl_->db,
+            "DELETE FROM sync_state WHERE resource = 'submissions' AND scope = ?;"
+        );
+        statement.bind(1, handle);
+        statement.step();
+    }
+    transaction.commit();
+}
+
+void CacheDatabase::clear_all_cache() {
+    Transaction transaction(impl_->db);
+    exec_sql(impl_->db, "DELETE FROM recommendation_history;");
+    exec_sql(impl_->db, "DELETE FROM feedback;");
+    exec_sql(impl_->db, "DELETE FROM submissions;");
+    exec_sql(impl_->db, "DELETE FROM problem_tags;");
+    exec_sql(impl_->db, "DELETE FROM problems;");
+    exec_sql(impl_->db, "DELETE FROM sync_state;");
+    transaction.commit();
+}
+
+namespace {
+
+std::int64_t count_rows(sqlite3* db, const char* sql, const std::string* handle = nullptr) {
+    Statement statement(db, sql);
+    if (handle != nullptr) {
+        statement.bind(1, *handle);
+    }
+    if (!statement.step()) {
+        return 0;
+    }
+    return statement.column_int64(0);
+}
+
+} // namespace
+
+std::size_t CacheDatabase::count_problems() const {
+    return static_cast<std::size_t>(count_rows(impl_->db, "SELECT COUNT(*) FROM problems;"));
+}
+
+std::size_t CacheDatabase::count_submissions(const std::string& handle) const {
+    return static_cast<std::size_t>(
+        count_rows(impl_->db, "SELECT COUNT(*) FROM submissions WHERE handle = ?;", &handle)
+    );
+}
+
+std::size_t CacheDatabase::count_feedback(const std::string& handle) const {
+    return static_cast<std::size_t>(
+        count_rows(impl_->db, "SELECT COUNT(*) FROM feedback WHERE handle = ?;", &handle)
+    );
+}
+
+std::size_t CacheDatabase::count_recommendation_history(const std::string& handle) const {
+    return static_cast<std::size_t>(
+        count_rows(
+            impl_->db,
+            "SELECT COUNT(*) FROM recommendation_history WHERE handle = ?;",
+            &handle
+        )
+    );
+}
+
 } // namespace cfrc
