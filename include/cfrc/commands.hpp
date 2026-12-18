@@ -1,4 +1,5 @@
 #pragma once
+#include "cfrc/config.hpp"
 #include <CLI/CLI.hpp>
 #include <string>
 
@@ -6,9 +7,26 @@ namespace cfrc {
 
 struct GlobalOptions {
   bool verbose = false;
-  std::string config_path;
+  mutable std::string config_path;
+
+  /// Lazily resolves and loads the config, caching the result.
+  const Config& get_config() const {
+    if (!config_loaded_) {
+      const auto resolved = ConfigManager::resolve_path(config_path);
+      config_path = resolved.string();
+      config_ = ConfigManager::load(resolved);
+      config_loaded_ = true;
+    }
+    return config_;
+  }
+
+  /// Forces a reload on the next get_config() call.
+  void reset_config() const { config_loaded_ = false; }
+
+private:
+  mutable Config config_{};
+  mutable bool config_loaded_ = false;
 };
 
 void setup_init_command(CLI::App& app, const GlobalOptions& global_opts);
 } // namespace cfrc
-
