@@ -44,19 +44,28 @@ struct ScopedEnv {
             had_value = true;
             old_value = old;
         }
+        set_value(value);
+    }
+
+    ~ScopedEnv() {
+        if (had_value && old_value) {
+            set_value(old_value->c_str());
+        } else {
+            set_value(nullptr);
+        }
+    }
+
+private:
+    void set_value(const char* value) {
+#ifdef _WIN32
+        _putenv_s(name.c_str(), value != nullptr ? value : "");
+#else
         if (value != nullptr) {
             setenv(name.c_str(), value, 1);
         } else {
             unsetenv(name.c_str());
         }
-    }
-
-    ~ScopedEnv() {
-        if (had_value && old_value) {
-            setenv(name.c_str(), old_value->c_str(), 1);
-        } else {
-            unsetenv(name.c_str());
-        }
+#endif
     }
 };
 
