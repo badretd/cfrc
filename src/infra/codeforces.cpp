@@ -1,4 +1,4 @@
-#include "cfrc/codeforces.hpp"
+#include "cfrc/infra/codeforces.hpp"
 
 #include <cpr/cpr.h>
 #include <nlohmann/json.hpp>

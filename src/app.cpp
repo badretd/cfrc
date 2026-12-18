@@ -1,7 +1,7 @@
 #include "cfrc/app.hpp"
-#include "cfrc/commands.hpp"
-#include "cfrc/config.hpp"
-#include "cfrc/tui.hpp"
+#include "cfrc/ui/commands.hpp"
+#include "cfrc/infra/config.hpp"
+#include "cfrc/ui/tui.hpp"
 #include <CLI/CLI.hpp>
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <spdlog/spdlog.h>

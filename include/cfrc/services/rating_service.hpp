@@ -1,7 +1,7 @@
 #pragma once
 
-#include "cfrc/config.hpp"
-#include "cfrc/rating.hpp"
+#include "cfrc/infra/config.hpp"
+#include "cfrc/domain/rating.hpp"
 
 #include <cstdint>
 #include <string>

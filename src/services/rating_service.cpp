@@ -1,7 +1,7 @@
-#include "cfrc/rating_service.hpp"
+#include "cfrc/services/rating_service.hpp"
 
-#include "cfrc/cache.hpp"
-#include "cfrc/codeforces.hpp"
+#include "cfrc/infra/cache.hpp"
+#include "cfrc/infra/codeforces.hpp"
 
 #include <spdlog/spdlog.h>
 

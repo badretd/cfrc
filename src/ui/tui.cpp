@@ -1,9 +1,10 @@
-#include "cfrc/tui.hpp"
+#include "cfrc/ui/tui.hpp"
 
-#include "cfrc/cache.hpp"
-#include "cfrc/chart.hpp"
-#include "cfrc/rating_service.hpp"
-#include "cfrc/sync_service.hpp"
+#include "cfrc/infra/cache.hpp"
+#include "cfrc/services/rating_service.hpp"
+#include "cfrc/services/sync_service.hpp"
+#include "cfrc/ui/chart.hpp"
+#include "cfrc/ui/format.hpp"
 
 #include <ftxui/component/component.hpp>
 #include <ftxui/component/event.hpp>
@@ -64,37 +65,6 @@ std::size_t contest_count(const std::shared_ptr<SharedData>& shared) {
     return shared->result.contests.size();
 }
 
-std::string format_delta(int delta) {
-    if (delta > 0) {
-        return "+" + std::to_string(delta);
-    }
-    return std::to_string(delta);
-}
-
-std::string pad_right(std::string value, std::size_t width) {
-    if (value.size() < width) {
-        value.append(width - value.size(), ' ');
-    }
-    return value;
-}
-
-std::string pad_left(std::string value, std::size_t width) {
-    if (value.size() < width) {
-        value.insert(0, width - value.size(), ' ');
-    }
-    return value;
-}
-
-std::string truncate_text(std::string value, std::size_t width) {
-    if (value.size() <= width) {
-        return value;
-    }
-    if (width <= 3) {
-        return value.substr(0, width);
-    }
-    return value.substr(0, width - 3) + "...";
-}
-
 Element styled_text(const std::string& value, Color color, bool use_color) {
     auto element = text(value);
     if (use_color) {
@@ -142,15 +112,15 @@ int contest_column_width(int terminal_columns) {
 Element contest_table_header(int contest_width, bool use_color) {
     Element header = hbox({
         text("  "),
-        text(pad_right("Date", 10)),
+        text(ui::pad_right("Date", 10)),
         text("  "),
-        text(pad_right("Contest", static_cast<std::size_t>(contest_width))),
+        text(ui::pad_right("Contest", static_cast<std::size_t>(contest_width))),
         text("  "),
-        text(pad_left("Rank", 5)),
+        text(ui::pad_left("Rank", 5)),
         text("  "),
-        text(pad_left("Delta", 6)),
+        text(ui::pad_left("Delta", 6)),
         text("  "),
-        text(pad_left("Rating", 6)),
+        text(ui::pad_left("Rating", 6)),
     });
     (void)use_color;
     return header | dim;
@@ -165,15 +135,15 @@ Element contest_table_row(
     const std::string marker = selected ? "\xE2\x80\xBA " : "  "; // "› "
     Element marker_element = selected ? accent_text(marker, use_color) : text(marker);
 
-    Element name = text(pad_right(
-        truncate_text(contest.contest_name, static_cast<std::size_t>(contest_width)),
+    Element name = text(ui::pad_right(
+        ui::truncate_text(contest.contest_name, static_cast<std::size_t>(contest_width)),
         static_cast<std::size_t>(contest_width)
     ));
     if (selected) {
         name = name | bold;
     }
 
-    const std::string delta_text = pad_left(format_delta(contest.delta()), 6);
+    const std::string delta_text = ui::pad_left(ui::format_delta(contest.delta()), 6);
     Element delta = text(delta_text);
     if (use_color && contest.delta() != 0) {
         delta = delta | ftxui::color(contest.delta() > 0 ? Color::Green : Color::Red);
@@ -181,15 +151,15 @@ Element contest_table_row(
 
     Element row = hbox({
         marker_element,
-        text(pad_right(format_contest_date(contest.update_time_seconds), 10)),
+        text(ui::pad_right(format_contest_date(contest.update_time_seconds), 10)),
         text("  "),
         name,
         text("  "),
-        text(pad_left(std::to_string(contest.rank), 5)),
+        text(ui::pad_left(std::to_string(contest.rank), 5)),
         text("  "),
         delta,
         text("  "),
-        text(pad_left(std::to_string(contest.new_rating), 6)),
+        text(ui::pad_left(std::to_string(contest.new_rating), 6)),
     });
     if (selected) {
         row = row | bold;
@@ -238,10 +208,10 @@ Element render_dashboard(
     rows.push_back(overview_row(
         "Best/worst",
         hbox({
-            styled_text(format_delta(contests.empty() ? 0 : stats.best_delta),
+            styled_text(ui::format_delta(contests.empty() ? 0 : stats.best_delta),
                         Color::Green, use_color),
             text("  \xC2\xB7  ") | dim,
-            styled_text(format_delta(contests.empty() ? 0 : stats.worst_delta),
+            styled_text(ui::format_delta(contests.empty() ? 0 : stats.worst_delta),
                         Color::Red, use_color),
         })
     ));
@@ -374,7 +344,7 @@ Element render_rating_screen(
         text(format_contest_date(selected.update_time_seconds)) | dim,
         text("  \xC2\xB7  rank " + std::to_string(selected.rank)) | dim,
         text("  \xC2\xB7  " + std::to_string(selected.old_rating) + " \xE2\x86\x92 " +
-             std::to_string(selected.new_rating) + " (" + format_delta(selected.delta()) + ")") | dim,
+             std::to_string(selected.new_rating) + " (" + ui::format_delta(selected.delta()) + ")") | dim,
     }));
 
     return vbox(std::move(rows)) | flex;

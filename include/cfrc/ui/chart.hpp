@@ -1,6 +1,6 @@
 #pragma once
 
-#include "cfrc/rating.hpp"
+#include "cfrc/domain/rating.hpp"
 
 #include <string>
 #include <vector>

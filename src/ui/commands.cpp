@@ -1,9 +1,10 @@
-#include "cfrc/commands.hpp"
-#include "cfrc/chart.hpp"
-#include "cfrc/codeforces.hpp"
-#include "cfrc/rating.hpp"
-#include "cfrc/rating_service.hpp"
-#include "cfrc/sync_service.hpp"
+#include "cfrc/ui/commands.hpp"
+#include "cfrc/ui/chart.hpp"
+#include "cfrc/infra/codeforces.hpp"
+#include "cfrc/domain/rating.hpp"
+#include "cfrc/services/rating_service.hpp"
+#include "cfrc/services/sync_service.hpp"
+#include "cfrc/ui/format.hpp"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -26,37 +27,6 @@ constexpr const char* kAnsiBold = "\x1b[1m";
 constexpr const char* kAnsiDim = "\x1b[2m";
 constexpr const char* kAnsiReset = "\x1b[0m";
 
-std::string format_delta(int delta) {
-  if (delta > 0) {
-    return "+" + std::to_string(delta);
-  }
-  return std::to_string(delta);
-}
-
-std::string pad_right(std::string value, std::size_t width) {
-  if (value.size() < width) {
-    value.append(width - value.size(), ' ');
-  }
-  return value;
-}
-
-std::string pad_left(std::string value, std::size_t width) {
-  if (value.size() < width) {
-    value.insert(0, width - value.size(), ' ');
-  }
-  return value;
-}
-
-std::string truncate_text(std::string value, std::size_t width) {
-  if (value.size() <= width) {
-    return value;
-  }
-  if (width <= 3) {
-    return value.substr(0, width);
-  }
-  return value.substr(0, width - 3) + "...";
-}
-
 std::string colorize(const std::string& text, const char* color, bool enabled) {
   if (!enabled) {
     return text;
@@ -66,9 +36,9 @@ std::string colorize(const std::string& text, const char* color, bool enabled) {
 
 std::string colorize_delta(int delta, bool enabled) {
   if (!enabled || delta == 0) {
-    return format_delta(delta);
+    return ui::format_delta(delta);
   }
-  return colorize(format_delta(delta), delta > 0 ? kAnsiGreen : kAnsiRed, true);
+  return colorize(ui::format_delta(delta), delta > 0 ? kAnsiGreen : kAnsiRed, true);
 }
 
 void print_rating_table(const std::vector<RatingChange>& contests, bool use_color) {
@@ -80,11 +50,11 @@ void print_rating_table(const std::vector<RatingChange>& contests, bool use_colo
   const int contest_width = std::clamp(width - 42, 20, 60);
 
   const std::string header =
-      pad_right("Date", 10) + "  " +
-      pad_right("Contest", static_cast<std::size_t>(contest_width)) + "  " +
-      pad_left("Rank", 6) + "  " +
-      pad_left("Delta", 7) + "  " +
-      pad_left("Rating", 7);
+      ui::pad_right("Date", 10) + "  " +
+      ui::pad_right("Contest", static_cast<std::size_t>(contest_width)) + "  " +
+      ui::pad_left("Rank", 6) + "  " +
+      ui::pad_left("Delta", 7) + "  " +
+      ui::pad_left("Rating", 7);
   std::cout << colorize(header, kAnsiBold, use_color) << '\n';
   std::cout << std::string(10, '-') << "  "
             << std::string(static_cast<std::size_t>(contest_width), '-') << "  "
@@ -94,21 +64,21 @@ void print_rating_table(const std::vector<RatingChange>& contests, bool use_colo
 
   for (const auto& contest : contests) {
     const std::string date = format_contest_date(contest.update_time_seconds);
-    const std::string name = truncate_text(contest.contest_name, static_cast<std::size_t>(contest_width));
+    const std::string name = ui::truncate_text(contest.contest_name, static_cast<std::size_t>(contest_width));
     const std::string rank = std::to_string(contest.rank);
     const std::string rating = std::to_string(contest.new_rating);
-    const std::string delta_plain = pad_left(format_delta(contest.delta()), 7);
+    const std::string delta_plain = ui::pad_left(ui::format_delta(contest.delta()), 7);
     const std::string delta_colored = colorize(
         delta_plain,
         contest.delta() > 0 ? kAnsiGreen : kAnsiRed,
         use_color && contest.delta() != 0
     );
 
-    std::cout << pad_right(date, 10) << "  "
-              << pad_right(name, static_cast<std::size_t>(contest_width)) << "  "
-              << pad_left(rank, 6) << "  "
+    std::cout << ui::pad_right(date, 10) << "  "
+              << ui::pad_right(name, static_cast<std::size_t>(contest_width)) << "  "
+              << ui::pad_left(rank, 6) << "  "
               << delta_colored << "  "
-              << pad_left(rating, 7) << '\n';
+              << ui::pad_left(rating, 7) << '\n';
   }
 }
 

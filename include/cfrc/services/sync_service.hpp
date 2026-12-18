@@ -1,6 +1,6 @@
 #pragma once
 
-#include "cfrc/config.hpp"
+#include "cfrc/infra/config.hpp"
 
 #include <cstdint>
 #include <string>

@@ -1,7 +1,7 @@
 #pragma once
 
-#include "cfrc/data.hpp"
-#include "cfrc/rating.hpp"
+#include "cfrc/domain/data.hpp"
+#include "cfrc/domain/rating.hpp"
 
 #include <optional>
 #include <stdexcept>

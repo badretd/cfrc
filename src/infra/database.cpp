@@ -1,6 +1,6 @@
-#include "cfrc/database.hpp"
+#include "cfrc/infra/database.hpp"
 
-#include "cfrc/cache.hpp"
+#include "cfrc/infra/cache.hpp"
 
 #include <sqlite3.h>
 

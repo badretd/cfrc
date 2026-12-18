@@ -1,4 +1,5 @@
-#include "cfrc/config.hpp"
+#include "cfrc/infra/config.hpp"
+#include "cfrc/infra/env.hpp"
 
 #include <spdlog/spdlog.h>
 #include <toml++/toml.hpp>
@@ -6,7 +7,6 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -29,8 +29,8 @@ std::string detect_system_timezone() {
         spdlog::debug("Could not detect timezone from system clock: {}", err.what());
     }
 
-    if (const char* tz = std::getenv("TZ"); tz != nullptr && tz[0] != '\0') {
-        std::string value(tz);
+    if (auto tz = get_env("TZ")) {
+        std::string value = *tz;
         if (value.starts_with(':')) {
             value.erase(0, 1);
         }
@@ -45,15 +45,6 @@ std::string detect_system_timezone() {
 namespace {
 
 namespace fs = std::filesystem;
-
-std::optional<std::string> get_env(const char* name) {
-    if (const char* val = std::getenv(name); val != nullptr && val[0] != '\0') {
-        spdlog::debug("env {} = '{}'", name, val);
-        return std::string(val);
-    }
-    spdlog::debug("env {} is not set", name);
-    return std::nullopt;
-}
 
 std::string trim(std::string_view input) {
     const auto first = input.find_first_not_of(" \t\r\n");

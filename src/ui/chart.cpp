@@ -1,4 +1,4 @@
-#include "cfrc/chart.hpp"
+#include "cfrc/ui/chart.hpp"
 
 #include <algorithm>
 #include <cmath>

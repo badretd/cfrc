@@ -1,10 +1,10 @@
-#include "cfrc/cache.hpp"
+#include "cfrc/infra/cache.hpp"
+#include "cfrc/infra/env.hpp"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
 #include <chrono>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <optional>
@@ -16,13 +16,6 @@ namespace cfrc {
 namespace {
 
 namespace fs = std::filesystem;
-
-std::optional<std::string> get_env(const char* name) {
-    if (const char* val = std::getenv(name); val != nullptr && val[0] != '\0') {
-        return std::string(val);
-    }
-    return std::nullopt;
-}
 
 std::string sanitize_handle(const std::string& handle) {
     std::string result;

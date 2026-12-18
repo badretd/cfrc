@@ -1,6 +1,6 @@
 #pragma once
 
-#include "cfrc/data.hpp"
+#include "cfrc/domain/data.hpp"
 
 #include <cstdint>
 #include <filesystem>

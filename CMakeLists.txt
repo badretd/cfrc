@@ -53,27 +53,53 @@ FetchContent_Declare(
 
 FetchContent_MakeAvailable(cli11 spdlog Catch2 tomlplusplus json ftxui)
 
-add_library(cfrc_core STATIC
-    src/app.cpp
-    src/cache.cpp
-    src/chart.cpp
-    src/commands.cpp
-    src/config.cpp
-    src/codeforces.cpp
-    src/database.cpp
-    src/rating.cpp
-    src/rating_service.cpp
-    src/sync_service.cpp
-    src/tui.cpp
-)
 find_package(SQLite3 REQUIRED)
+
+add_library(cfrc_core STATIC
+    src/domain/rating.cpp
+    src/infra/cache.cpp
+    src/infra/codeforces.cpp
+    src/infra/config.cpp
+    src/infra/database.cpp
+    src/infra/env.cpp
+    src/services/rating_service.cpp
+    src/services/sync_service.cpp
+)
 target_include_directories(cfrc_core PUBLIC include)
-target_link_libraries(cfrc_core PUBLIC CLI11::CLI11 spdlog::spdlog cpr::cpr nlohmann_json::nlohmann_json tomlplusplus::tomlplusplus ftxui::screen ftxui::dom ftxui::component SQLite3::SQLite3)
+target_link_libraries(cfrc_core PUBLIC
+    spdlog::spdlog
+    cpr::cpr
+    nlohmann_json::nlohmann_json
+    tomlplusplus::tomlplusplus
+    SQLite3::SQLite3
+)
+
+add_library(cfrc_ui STATIC
+    src/app.cpp
+    src/ui/chart.cpp
+    src/ui/commands.cpp
+    src/ui/format.cpp
+    src/ui/tui.cpp
+)
+target_link_libraries(cfrc_ui PUBLIC cfrc_core CLI11::CLI11)
+target_link_libraries(cfrc_ui PRIVATE
+    ftxui::screen
+    ftxui::dom
+    ftxui::component
+    spdlog::spdlog
+    nlohmann_json::nlohmann_json
+)
 
 add_executable(cfrc src/main.cpp)
-target_link_libraries(cfrc PRIVATE cfrc_core)
+target_link_libraries(cfrc PRIVATE cfrc_ui)
 
 enable_testing()
-add_executable(unit_tests tests/test_core.cpp)
-target_link_libraries(unit_tests PRIVATE cfrc_core Catch2::Catch2WithMain)
+add_executable(unit_tests
+    tests/cache_test.cpp
+    tests/cli_test.cpp
+    tests/config_test.cpp
+    tests/rating_test.cpp
+    tests/sync_test.cpp
+)
+target_link_libraries(unit_tests PRIVATE cfrc_ui Catch2::Catch2WithMain)
 add_test(NAME CoreTests COMMAND unit_tests)
