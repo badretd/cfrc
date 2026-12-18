@@ -43,6 +43,9 @@ struct RecommendationFilters {
     std::optional<int> max_rating;
     std::vector<std::string> include_tags;
     std::vector<std::string> exclude_tags;
+    std::unordered_set<std::string> excluded_keys;
+    std::unordered_map<std::string, double> tag_target_offsets;
+    std::unordered_map<std::string, double> tag_boost;
     bool explain = false;
     bool allow_recently_attempted = false;
     std::int64_t revisit_cooldown_seconds = 7 * 24 * 60 * 60;
@@ -55,6 +58,7 @@ struct ScoreBreakdown {
     double exploration = 0.0;
     double revisit = 0.0;
     double quality = 0.0;
+    double feedback_boost = 0.0;
     double fatigue_penalty = 0.0;
     double diversity_penalty = 0.0;
 };

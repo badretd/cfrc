@@ -1,6 +1,8 @@
 #pragma once
 
 #include "cfrc/domain/data.hpp"
+#include "cfrc/domain/feedback.hpp"
+#include "cfrc/domain/recommendation.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -20,6 +22,16 @@ struct SyncState {
     std::string api_url;
     std::int64_t fetched_at = 0;
     std::size_t item_count = 0;
+};
+
+struct RecommendationHistoryEntry {
+    std::string handle;
+    int contest_id = 0;
+    std::string problem_index;
+    double score = 0.0;
+    std::int64_t recommended_at = 0;
+
+    bool operator==(const RecommendationHistoryEntry&) const = default;
 };
 
 /// Resolves the SQLite cache database path inside the cache directory.
@@ -58,6 +70,37 @@ public:
         const std::string& resource,
         const std::string& scope = ""
     ) const;
+
+    /// Appends generated recommendations to recommendation history.
+    void record_recommendations(
+        const std::string& handle,
+        const std::vector<Recommendation>& recommendations,
+        std::int64_t recommended_at
+    );
+
+    std::vector<RecommendationHistoryEntry> load_recommendation_history(
+        const std::string& handle,
+        std::size_t limit = 100
+    ) const;
+
+    /// Inserts or replaces feedback for a problem.
+    void set_feedback(const FeedbackEntry& entry);
+
+    std::optional<FeedbackEntry> get_feedback(
+        const std::string& handle,
+        int contest_id,
+        const std::string& problem_index
+    ) const;
+
+    std::vector<FeedbackEntry> load_feedback(const std::string& handle) const;
+
+    bool remove_feedback(
+        const std::string& handle,
+        int contest_id,
+        const std::string& problem_index
+    );
+
+    void clear_feedback(const std::string& handle);
 
 private:
     struct Impl;

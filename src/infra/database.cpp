@@ -62,6 +62,10 @@ public:
         check_sqlite(sqlite3_bind_int64(stmt_, index, value), db_, "Failed to bind int64");
     }
 
+    void bind(int index, double value) {
+        check_sqlite(sqlite3_bind_double(stmt_, index, value), db_, "Failed to bind double");
+    }
+
     void bind(int index, const std::string& value) {
         check_sqlite(
             sqlite3_bind_text(stmt_, index, value.c_str(), -1, SQLITE_TRANSIENT),
@@ -97,6 +101,10 @@ public:
 
     std::int64_t column_int64(int column) const {
         return sqlite3_column_int64(stmt_, column);
+    }
+
+    double column_double(int column) const {
+        return sqlite3_column_double(stmt_, column);
     }
 
     bool column_is_null(int column) const {
@@ -474,6 +482,149 @@ std::optional<SyncState> CacheDatabase::get_sync_state(
     state.fetched_at = statement.column_int64(1);
     state.item_count = static_cast<std::size_t>(statement.column_int64(2));
     return state;
+}
+
+void CacheDatabase::record_recommendations(
+    const std::string& handle,
+    const std::vector<Recommendation>& recommendations,
+    std::int64_t recommended_at
+) {
+    if (recommendations.empty()) {
+        return;
+    }
+    Transaction transaction(impl_->db);
+    Statement insert(
+        impl_->db,
+        "INSERT INTO recommendation_history"
+        "(handle, contest_id, problem_index, score, recommended_at) "
+        "VALUES(?, ?, ?, ?, ?);"
+    );
+    for (const auto& rec : recommendations) {
+        insert.reset();
+        insert.bind(1, handle);
+        insert.bind(2, rec.problem.contest_id);
+        insert.bind(3, rec.problem.index);
+        insert.bind(4, rec.score);
+        insert.bind(5, recommended_at);
+        insert.step();
+    }
+    transaction.commit();
+}
+
+std::vector<RecommendationHistoryEntry> CacheDatabase::load_recommendation_history(
+    const std::string& handle,
+    std::size_t limit
+) const {
+    std::vector<RecommendationHistoryEntry> entries;
+    Statement statement(
+        impl_->db,
+        "SELECT handle, contest_id, problem_index, score, recommended_at "
+        "FROM recommendation_history WHERE handle = ? "
+        "ORDER BY recommended_at DESC, id ASC LIMIT ?;"
+    );
+    statement.bind(1, handle);
+    statement.bind(2, static_cast<std::int64_t>(limit));
+    while (statement.step()) {
+        RecommendationHistoryEntry entry;
+        entry.handle = statement.column_text(0);
+        entry.contest_id = statement.column_int(1);
+        entry.problem_index = statement.column_text(2);
+        entry.score = statement.column_double(3);
+        entry.recommended_at = statement.column_int64(4);
+        entries.push_back(std::move(entry));
+    }
+    return entries;
+}
+
+void CacheDatabase::set_feedback(const FeedbackEntry& entry) {
+    Statement statement(
+        impl_->db,
+        "INSERT INTO feedback(handle, contest_id, problem_index, kind, created_at) "
+        "VALUES(?, ?, ?, ?, ?) "
+        "ON CONFLICT(handle, contest_id, problem_index) DO UPDATE SET "
+        "kind = excluded.kind, created_at = excluded.created_at;"
+    );
+    statement.bind(1, entry.handle);
+    statement.bind(2, entry.contest_id);
+    statement.bind(3, entry.problem_index);
+    statement.bind(4, feedback_to_string(entry.kind));
+    statement.bind(5, entry.created_at);
+    statement.step();
+}
+
+std::optional<FeedbackEntry> CacheDatabase::get_feedback(
+    const std::string& handle,
+    int contest_id,
+    const std::string& problem_index
+) const {
+    Statement statement(
+        impl_->db,
+        "SELECT handle, contest_id, problem_index, kind, created_at "
+        "FROM feedback WHERE handle = ? AND contest_id = ? AND problem_index = ?;"
+    );
+    statement.bind(1, handle);
+    statement.bind(2, contest_id);
+    statement.bind(3, problem_index);
+    if (!statement.step()) {
+        return std::nullopt;
+    }
+    const auto kind = parse_feedback_kind(statement.column_text(3));
+    if (!kind) {
+        return std::nullopt;
+    }
+    FeedbackEntry entry;
+    entry.handle = statement.column_text(0);
+    entry.contest_id = statement.column_int(1);
+    entry.problem_index = statement.column_text(2);
+    entry.kind = *kind;
+    entry.created_at = statement.column_int64(4);
+    return entry;
+}
+
+std::vector<FeedbackEntry> CacheDatabase::load_feedback(const std::string& handle) const {
+    std::vector<FeedbackEntry> entries;
+    Statement statement(
+        impl_->db,
+        "SELECT handle, contest_id, problem_index, kind, created_at "
+        "FROM feedback WHERE handle = ? ORDER BY created_at DESC, contest_id, problem_index;"
+    );
+    statement.bind(1, handle);
+    while (statement.step()) {
+        const auto kind = parse_feedback_kind(statement.column_text(3));
+        if (!kind) {
+            continue;
+        }
+        FeedbackEntry entry;
+        entry.handle = statement.column_text(0);
+        entry.contest_id = statement.column_int(1);
+        entry.problem_index = statement.column_text(2);
+        entry.kind = *kind;
+        entry.created_at = statement.column_int64(4);
+        entries.push_back(std::move(entry));
+    }
+    return entries;
+}
+
+bool CacheDatabase::remove_feedback(
+    const std::string& handle,
+    int contest_id,
+    const std::string& problem_index
+) {
+    Statement statement(
+        impl_->db,
+        "DELETE FROM feedback WHERE handle = ? AND contest_id = ? AND problem_index = ?;"
+    );
+    statement.bind(1, handle);
+    statement.bind(2, contest_id);
+    statement.bind(3, problem_index);
+    statement.step();
+    return sqlite3_changes(impl_->db) > 0;
+}
+
+void CacheDatabase::clear_feedback(const std::string& handle) {
+    Statement statement(impl_->db, "DELETE FROM feedback WHERE handle = ?;");
+    statement.bind(1, handle);
+    statement.step();
 }
 
 } // namespace cfrc

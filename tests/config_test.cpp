@@ -32,6 +32,14 @@ TEST_CASE("Config roundtrip saves and loads all fields", "[config]") {
     original.handle = "tourist";
     original.timezone = "Asia/Almaty";
     original.rating = 3408;
+    original.preferences.default_limit = 15;
+    original.preferences.target_solve_probability = 0.5;
+    original.preferences.revisit_cooldown_days = 3;
+    original.preferences.allow_recently_attempted = true;
+    original.preferences.min_rating = 1200;
+    original.preferences.max_rating = 2200;
+    original.preferences.include_tags = {"dp", "graphs"};
+    original.preferences.exclude_tags = {"geometry"};
 
     const auto path = dir.path / "nested" / "cfrc" / "config.toml";
     cfrc::ConfigManager::save(original, path);
@@ -46,9 +54,11 @@ TEST_CASE("Config roundtrip saves and loads all fields", "[config]") {
     const auto serialized = cfrc::ConfigManager::to_toml(original);
     REQUIRE(serialized.find("[api]") != std::string::npos);
     REQUIRE(serialized.find("[user]") != std::string::npos);
+    REQUIRE(serialized.find("[preferences]") != std::string::npos);
     REQUIRE(serialized.find("recommendations") == std::string::npos);
-    REQUIRE(serialized.find("tags") == std::string::npos);
     REQUIRE(serialized.find("api_url") == std::string::npos);
+    REQUIRE(serialized.find("default_limit") != std::string::npos);
+    REQUIRE(serialized.find("include_tags") != std::string::npos);
     REQUIRE(serialized.find("tourist") != std::string::npos);
     REQUIRE(serialized.find("3408") != std::string::npos);
 }
@@ -131,6 +141,21 @@ TEST_CASE("Invalid TOML and invalid values throw ConfigError", "[config]") {
     SECTION("invalid env integer") {
         ScopedEnv bad("CFRC_API_TIMEOUT", "not-a-number");
         REQUIRE_THROWS_AS(cfrc::ConfigManager::load(dir.path / "missing.toml"), cfrc::ConfigError);
+    }
+
+    SECTION("invalid preference values") {
+        cfrc::Config cfg;
+        cfg.preferences.default_limit = 0;
+        REQUIRE_THROWS_AS(cfrc::ConfigManager::validate(cfg), cfrc::ConfigError);
+
+        cfg = cfrc::Config{};
+        cfg.preferences.target_solve_probability = 1.5;
+        REQUIRE_THROWS_AS(cfrc::ConfigManager::validate(cfg), cfrc::ConfigError);
+
+        cfg = cfrc::Config{};
+        cfg.preferences.min_rating = 2000;
+        cfg.preferences.max_rating = 1000;
+        REQUIRE_THROWS_AS(cfrc::ConfigManager::validate(cfg), cfrc::ConfigError);
     }
 }
 

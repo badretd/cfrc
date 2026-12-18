@@ -1,5 +1,7 @@
 #pragma once
 
+#include "cfrc/domain/preferences.hpp"
+
 #include <filesystem>
 #include <optional>
 #include <stdexcept>
@@ -25,6 +27,9 @@ struct Config {
     std::optional<std::string> handle;
     std::string timezone = detect_system_timezone();
     std::optional<int> rating;
+
+    // [preferences]
+    UserPreferences preferences;
 
     bool operator==(const Config&) const = default;
 };

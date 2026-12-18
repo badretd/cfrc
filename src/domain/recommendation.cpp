@@ -1,3 +1,4 @@
+#include "cfrc/domain/preferences.hpp"
 #include "cfrc/domain/recommendation.hpp"
 
 #include <algorithm>
@@ -21,24 +22,10 @@ constexpr double kWeaknessWeight = 0.25;
 constexpr double kExplorationWeight = 0.10;
 constexpr double kRevisitWeight = 0.12;
 constexpr double kQualityWeight = 0.08;
+constexpr double kFeedbackBoostWeight = 0.10;
 constexpr double kFatigueWeight = 0.08;
 constexpr double kDiversityWeight = 0.22;
 constexpr double kFatigueWindowDays = 3.0;
-
-std::string normalize_tag(std::string value) {
-    const auto first = value.find_first_not_of(" \t\r\n");
-    if (first == std::string::npos) {
-        return {};
-    }
-    const auto last = value.find_last_not_of(" \t\r\n");
-    std::string result = value.substr(first, last - first + 1);
-    for (char& ch : result) {
-        if (ch >= 'A' && ch <= 'Z') {
-            ch = static_cast<char>(ch - 'A' + 'a');
-        }
-    }
-    return result;
-}
 
 std::unordered_set<std::string> normalize_tags(const std::vector<std::string>& tags) {
     std::unordered_set<std::string> result;
@@ -100,7 +87,10 @@ void add_reasons(
     double weakness,
     double exploration,
     double revisit,
-    double predicted_probability
+    double predicted_probability,
+    double target_offset,
+    double feedback_boost,
+    const std::unordered_map<std::string, double>& tag_boost
 ) {
     const int percent = static_cast<int>(std::lround(predicted_probability * 100.0));
     if (predicted_probability >= 0.25 && predicted_probability <= 0.65) {
@@ -174,6 +164,29 @@ void add_reasons(
         recommendation.reasons.push_back("revisit: previously attempted, not solved");
     }
 
+    if (std::abs(target_offset) >= 0.01) {
+        recommendation.reasons.push_back(
+            target_offset > 0.0
+                ? "difficulty eased based on your feedback"
+                : "difficulty raised based on your feedback"
+        );
+    }
+
+    if (feedback_boost >= 0.15) {
+        std::string best_tag;
+        double best_boost = 0.0;
+        for (const auto& tag : tags) {
+            const auto it = tag_boost.find(tag);
+            if (it != tag_boost.end() && it->second > best_boost) {
+                best_boost = it->second;
+                best_tag = tag;
+            }
+        }
+        if (!best_tag.empty()) {
+            recommendation.reasons.push_back("matches your interest: " + best_tag);
+        }
+    }
+
     (void)effective_skill;
 }
 
@@ -197,7 +210,7 @@ std::vector<Recommendation> recommend_problems(
 
     const auto include_tags = normalize_tags(filters.include_tags);
     const auto exclude_tags = normalize_tags(filters.exclude_tags);
-    const double target_probability = std::clamp(filters.target_solve_probability, 0.1, 0.9);
+    const double base_target_probability = std::clamp(filters.target_solve_probability, 0.1, 0.9);
 
     struct Candidate {
         Recommendation recommendation;
@@ -247,7 +260,7 @@ std::vector<Recommendation> recommend_problems(
         }
 
         const std::string key = problem.key();
-        if (profile.solved_keys.contains(key)) {
+        if (profile.solved_keys.contains(key) || filters.excluded_keys.contains(key)) {
             continue;
         }
 
@@ -267,8 +280,21 @@ std::vector<Recommendation> recommend_problems(
         double weakness = 0.0;
         double exploration = 0.0;
         double fatigue = 0.0;
+        double target_offset_sum = 0.0;
+        int target_offset_count = 0;
+        double feedback_boost = 0.0;
 
         for (const auto& tag : tags) {
+            const auto offset_it = filters.tag_target_offsets.find(tag);
+            if (offset_it != filters.tag_target_offsets.end()) {
+                target_offset_sum += offset_it->second;
+                ++target_offset_count;
+            }
+            const auto boost_it = filters.tag_boost.find(tag);
+            if (boost_it != filters.tag_boost.end()) {
+                feedback_boost = std::max(feedback_boost, boost_it->second);
+            }
+
             const auto skill_it = profile.tags.find(tag);
             if (skill_it == profile.tags.end()) {
                 exploration = std::max(exploration, 1.0);
@@ -298,6 +324,14 @@ std::vector<Recommendation> recommend_problems(
 
         const double effective_skill = weighted_skill_sum / skill_weight;
         const double predicted_probability = solve_probability(effective_skill, *problem.rating);
+        const double target_offset = target_offset_count > 0
+            ? target_offset_sum / static_cast<double>(target_offset_count)
+            : 0.0;
+        const double target_probability = std::clamp(
+            base_target_probability + target_offset,
+            0.1,
+            0.9
+        );
         const double probability_error =
             (predicted_probability - target_probability) / kLearningZoneSigma;
         const double difficulty_fit = std::exp(-(probability_error * probability_error));
@@ -320,6 +354,7 @@ std::vector<Recommendation> recommend_problems(
         breakdown.exploration = exploration;
         breakdown.revisit = revisit;
         breakdown.quality = quality;
+        breakdown.feedback_boost = feedback_boost;
         breakdown.fatigue_penalty = fatigue;
 
         const double base_score =
@@ -327,7 +362,8 @@ std::vector<Recommendation> recommend_problems(
             kWeaknessWeight * weakness +
             kExplorationWeight * exploration +
             kRevisitWeight * revisit +
-            kQualityWeight * quality -
+            kQualityWeight * quality +
+            kFeedbackBoostWeight * feedback_boost -
             kFatigueWeight * fatigue;
 
         Recommendation recommendation;
@@ -343,7 +379,10 @@ std::vector<Recommendation> recommend_problems(
             weakness,
             exploration,
             revisit,
-            predicted_probability
+            predicted_probability,
+            target_offset,
+            feedback_boost,
+            filters.tag_boost
         );
         pool.push_back(Candidate{std::move(recommendation), problem_index});
     }

@@ -119,6 +119,72 @@ std::optional<int64_t> get_integer(
     return value->get();
 }
 
+std::optional<bool> get_boolean(
+    const toml::table& table,
+    std::string_view key,
+    const std::string& full_key,
+    const fs::path& path
+) {
+    const toml::node* node = table.get(key);
+    if (node == nullptr) {
+        return std::nullopt;
+    }
+    const auto* value = node->as_boolean();
+    if (value == nullptr) {
+        throw ConfigError("Config " + path.string() + ": '" + full_key + "' must be a boolean");
+    }
+    return value->get();
+}
+
+std::optional<double> get_double(
+    const toml::table& table,
+    std::string_view key,
+    const std::string& full_key,
+    const fs::path& path
+) {
+    const toml::node* node = table.get(key);
+    if (node == nullptr) {
+        return std::nullopt;
+    }
+    if (const auto* value = node->as_floating_point()) {
+        return value->get();
+    }
+    if (const auto* value = node->as_integer()) {
+        return static_cast<double>(value->get());
+    }
+    throw ConfigError("Config " + path.string() + ": '" + full_key + "' must be a number");
+}
+
+std::optional<std::vector<std::string>> get_string_array(
+    const toml::table& table,
+    std::string_view key,
+    const std::string& full_key,
+    const fs::path& path
+) {
+    const toml::node* node = table.get(key);
+    if (node == nullptr) {
+        return std::nullopt;
+    }
+    const auto* array = node->as_array();
+    if (array == nullptr) {
+        throw ConfigError(
+            "Config " + path.string() + ": '" + full_key + "' must be an array of strings"
+        );
+    }
+    std::vector<std::string> result;
+    result.reserve(array->size());
+    for (const auto& element : *array) {
+        const auto* value = element.as_string();
+        if (value == nullptr) {
+            throw ConfigError(
+                "Config " + path.string() + ": '" + full_key + "' must be an array of strings"
+            );
+        }
+        result.push_back(value->get());
+    }
+    return result;
+}
+
 void warn_unknown_keys(
     const toml::table& table,
     std::initializer_list<std::string_view> known,
@@ -139,7 +205,7 @@ void warn_unknown_keys(
 Config load_from_table(const toml::table& root, const fs::path& path) {
     Config cfg;
 
-    warn_unknown_keys(root, {"api", "user", "timezone"}, "");
+    warn_unknown_keys(root, {"api", "user", "timezone", "preferences"}, "");
 
     if (const auto* api = optional_table(root, "api", path)) {
         warn_unknown_keys(*api, {"url", "timeout_seconds", "retries"}, "api.");
@@ -189,6 +255,80 @@ Config load_from_table(const toml::table& root, const fs::path& path) {
     }
     if (file_timezone) {
         cfg.timezone = *file_timezone;
+    }
+
+    if (const auto* preferences = optional_table(root, "preferences", path)) {
+        warn_unknown_keys(
+            *preferences,
+            {
+                "default_limit",
+                "target_solve_probability",
+                "revisit_cooldown_days",
+                "allow_recently_attempted",
+                "min_rating",
+                "max_rating",
+                "include_tags",
+                "exclude_tags",
+            },
+            "preferences."
+        );
+        if (auto value = get_integer(*preferences, "default_limit", "preferences.default_limit", path)) {
+            cfg.preferences.default_limit = to_int_domain(*value, "preferences.default_limit", path);
+        }
+        if (auto value = get_double(
+                *preferences,
+                "target_solve_probability",
+                "preferences.target_solve_probability",
+                path)) {
+            cfg.preferences.target_solve_probability = *value;
+        }
+        if (auto value = get_integer(
+                *preferences,
+                "revisit_cooldown_days",
+                "preferences.revisit_cooldown_days",
+                path)) {
+            cfg.preferences.revisit_cooldown_days =
+                to_int_domain(*value, "preferences.revisit_cooldown_days", path);
+        }
+        if (auto value = get_boolean(
+                *preferences,
+                "allow_recently_attempted",
+                "preferences.allow_recently_attempted",
+                path)) {
+            cfg.preferences.allow_recently_attempted = *value;
+        }
+        if (auto value = get_integer(*preferences, "min_rating", "preferences.min_rating", path)) {
+            cfg.preferences.min_rating = to_int_domain(*value, "preferences.min_rating", path);
+        }
+        if (auto value = get_integer(*preferences, "max_rating", "preferences.max_rating", path)) {
+            cfg.preferences.max_rating = to_int_domain(*value, "preferences.max_rating", path);
+        }
+        if (auto values = get_string_array(
+                *preferences,
+                "include_tags",
+                "preferences.include_tags",
+                path)) {
+            cfg.preferences.include_tags.clear();
+            for (auto& tag : *values) {
+                auto normalized = normalize_tag(std::move(tag));
+                if (!normalized.empty()) {
+                    cfg.preferences.include_tags.push_back(std::move(normalized));
+                }
+            }
+        }
+        if (auto values = get_string_array(
+                *preferences,
+                "exclude_tags",
+                "preferences.exclude_tags",
+                path)) {
+            cfg.preferences.exclude_tags.clear();
+            for (auto& tag : *values) {
+                auto normalized = normalize_tag(std::move(tag));
+                if (!normalized.empty()) {
+                    cfg.preferences.exclude_tags.push_back(std::move(normalized));
+                }
+            }
+        }
     }
 
     return cfg;
@@ -337,6 +477,44 @@ void ConfigManager::validate(const Config& cfg) {
             "user.rating must be between 0 and 4000"
         );
     }
+    require(
+        cfg.preferences.default_limit >= 1 && cfg.preferences.default_limit <= 100,
+        "preferences.default_limit must be between 1 and 100"
+    );
+    require(
+        cfg.preferences.target_solve_probability >= 0.10 &&
+            cfg.preferences.target_solve_probability <= 0.90,
+        "preferences.target_solve_probability must be between 0.10 and 0.90"
+    );
+    require(
+        cfg.preferences.revisit_cooldown_days >= 0 &&
+            cfg.preferences.revisit_cooldown_days <= 365,
+        "preferences.revisit_cooldown_days must be between 0 and 365"
+    );
+    if (cfg.preferences.min_rating) {
+        require(
+            *cfg.preferences.min_rating >= 1 && *cfg.preferences.min_rating <= 4000,
+            "preferences.min_rating must be between 1 and 4000"
+        );
+    }
+    if (cfg.preferences.max_rating) {
+        require(
+            *cfg.preferences.max_rating >= 1 && *cfg.preferences.max_rating <= 4000,
+            "preferences.max_rating must be between 1 and 4000"
+        );
+    }
+    if (cfg.preferences.min_rating && cfg.preferences.max_rating) {
+        require(
+            *cfg.preferences.min_rating <= *cfg.preferences.max_rating,
+            "preferences.min_rating must be <= preferences.max_rating"
+        );
+    }
+    for (const auto& tag : cfg.preferences.include_tags) {
+        require(!tag.empty(), "preferences.include_tags must not contain empty tags");
+    }
+    for (const auto& tag : cfg.preferences.exclude_tags) {
+        require(!tag.empty(), "preferences.exclude_tags must not contain empty tags");
+    }
 }
 
 std::string ConfigManager::to_toml(const Config& cfg) {
@@ -359,6 +537,51 @@ std::string ConfigManager::to_toml(const Config& cfg) {
         user_table.insert("rating", static_cast<int64_t>(*cfg.rating));
     }
     root.insert("user", std::move(user_table));
+
+    toml::table preferences_table;
+    preferences_table.insert(
+        "default_limit",
+        static_cast<int64_t>(cfg.preferences.default_limit)
+    );
+    preferences_table.insert(
+        "target_solve_probability",
+        cfg.preferences.target_solve_probability
+    );
+    preferences_table.insert(
+        "revisit_cooldown_days",
+        static_cast<int64_t>(cfg.preferences.revisit_cooldown_days)
+    );
+    preferences_table.insert(
+        "allow_recently_attempted",
+        cfg.preferences.allow_recently_attempted
+    );
+    if (cfg.preferences.min_rating) {
+        preferences_table.insert(
+            "min_rating",
+            static_cast<int64_t>(*cfg.preferences.min_rating)
+        );
+    }
+    if (cfg.preferences.max_rating) {
+        preferences_table.insert(
+            "max_rating",
+            static_cast<int64_t>(*cfg.preferences.max_rating)
+        );
+    }
+    {
+        toml::array include;
+        for (const auto& tag : cfg.preferences.include_tags) {
+            include.push_back(tag);
+        }
+        preferences_table.insert("include_tags", std::move(include));
+    }
+    {
+        toml::array exclude;
+        for (const auto& tag : cfg.preferences.exclude_tags) {
+            exclude.push_back(tag);
+        }
+        preferences_table.insert("exclude_tags", std::move(exclude));
+    }
+    root.insert("preferences", std::move(preferences_table));
 
     std::ostringstream out;
     out << "# cfrc configuration file\n\n" << root;

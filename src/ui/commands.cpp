@@ -334,6 +334,9 @@ void setup_recommend_command(CLI::App& app, const GlobalOptions& global_opts) {
     int max_rating = 0;
     std::string tags;
     std::string exclude_tags;
+    int cooldown_days = 7;
+    double target_probability = 0.42;
+    bool allow_recently_attempted = false;
     bool explain = false;
     bool refresh = false;
   };
@@ -342,15 +345,40 @@ void setup_recommend_command(CLI::App& app, const GlobalOptions& global_opts) {
   auto* sub = app.add_subcommand("recommend", "Recommend Codeforces problems for practice");
   sub->fallthrough();
   sub->add_option("-u,--handle", opts->handle, "Codeforces handle (defaults to config)");
-  sub->add_option("-n,--limit", opts->limit, "Number of recommendations")->check(CLI::PositiveNumber);
-  sub->add_option("--min-rating", opts->min_rating, "Minimum problem rating")->check(CLI::NonNegativeNumber);
-  sub->add_option("--max-rating", opts->max_rating, "Maximum problem rating")->check(CLI::NonNegativeNumber);
-  sub->add_option("--tags", opts->tags, "Only include problems matching any of these comma-separated tags");
-  sub->add_option("--exclude-tags", opts->exclude_tags, "Exclude problems with any of these comma-separated tags");
+  auto* limit_option =
+    sub->add_option("-n,--limit", opts->limit, "Number of recommendations")->check(CLI::PositiveNumber);
+  auto* min_rating_option =
+    sub->add_option("--min-rating", opts->min_rating, "Minimum problem rating")->check(CLI::NonNegativeNumber);
+  auto* max_rating_option =
+    sub->add_option("--max-rating", opts->max_rating, "Maximum problem rating")->check(CLI::NonNegativeNumber);
+  auto* tags_option =
+    sub->add_option("--tags", opts->tags, "Only include problems matching any of these comma-separated tags");
+  auto* exclude_tags_option =
+    sub->add_option("--exclude-tags", opts->exclude_tags, "Exclude problems with any of these comma-separated tags");
+  auto* cooldown_option =
+    sub->add_option("--cooldown-days", opts->cooldown_days, "Revisit cooldown for attempted problems in days")
+      ->check(CLI::NonNegativeNumber);
+  auto* target_option =
+    sub->add_option("--target-probability", opts->target_probability, "Target solve probability (0.10-0.90)")
+      ->check(CLI::Range(0.10, 0.90));
+  auto* allow_option =
+    sub->add_flag("--allow-recently-attempted", opts->allow_recently_attempted,
+                  "Allow recently attempted problems");
   sub->add_flag("--explain", opts->explain, "Show recommendation reasons");
   sub->add_flag("--refresh", opts->refresh, "Refresh data from Codeforces before recommending");
 
-  sub->callback([opts, &global_opts]() {
+  sub->callback([
+    opts,
+    &global_opts,
+    limit_option,
+    min_rating_option,
+    max_rating_option,
+    tags_option,
+    exclude_tags_option,
+    cooldown_option,
+    target_option,
+    allow_option
+  ]() {
     const Config& cfg = global_opts.get_config();
     const std::string handle = !opts->handle.empty()
       ? opts->handle
@@ -393,16 +421,31 @@ void setup_recommend_command(CLI::App& app, const GlobalOptions& global_opts) {
 
     RecommendationRequest request;
     request.refresh = opts->refresh;
-    request.filters.limit = static_cast<std::size_t>(opts->limit);
-    if (opts->min_rating > 0) {
-      request.filters.min_rating = opts->min_rating;
+    if (limit_option->count() > 0) {
+      request.limit = static_cast<std::size_t>(opts->limit);
     }
-    if (opts->max_rating > 0) {
-      request.filters.max_rating = opts->max_rating;
+    if (min_rating_option->count() > 0 && opts->min_rating > 0) {
+      request.min_rating = opts->min_rating;
     }
-    request.filters.include_tags = parse_tags(opts->tags);
-    request.filters.exclude_tags = parse_tags(opts->exclude_tags);
-    request.filters.explain = opts->explain;
+    if (max_rating_option->count() > 0 && opts->max_rating > 0) {
+      request.max_rating = opts->max_rating;
+    }
+    if (tags_option->count() > 0) {
+      request.include_tags = parse_tags(opts->tags);
+    }
+    if (exclude_tags_option->count() > 0) {
+      request.exclude_tags = parse_tags(opts->exclude_tags);
+    }
+    if (cooldown_option->count() > 0) {
+      request.revisit_cooldown_days = opts->cooldown_days;
+    }
+    if (target_option->count() > 0) {
+      request.target_solve_probability = opts->target_probability;
+    }
+    if (allow_option->count() > 0) {
+      request.allow_recently_attempted = opts->allow_recently_attempted;
+    }
+    request.explain = opts->explain;
 
     const auto result = generate_recommendations(cfg, handle, request);
 
@@ -436,6 +479,7 @@ void setup_recommend_command(CLI::App& app, const GlobalOptions& global_opts) {
           {"exploration", rec.breakdown.exploration},
           {"revisit", rec.breakdown.revisit},
           {"quality", rec.breakdown.quality},
+          {"feedback_boost", rec.breakdown.feedback_boost},
           {"fatigue_penalty", rec.breakdown.fatigue_penalty},
           {"diversity_penalty", rec.breakdown.diversity_penalty},
         };

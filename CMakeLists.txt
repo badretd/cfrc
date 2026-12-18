@@ -56,6 +56,8 @@ FetchContent_MakeAvailable(cli11 spdlog Catch2 tomlplusplus json ftxui)
 find_package(SQLite3 REQUIRED)
 
 add_library(cfrc_core STATIC
+    src/domain/feedback.cpp
+    src/domain/preferences.cpp
     src/domain/rating.cpp
     src/domain/recommendation.cpp
     src/infra/cache.cpp
@@ -63,6 +65,7 @@ add_library(cfrc_core STATIC
     src/infra/config.cpp
     src/infra/database.cpp
     src/infra/env.cpp
+    src/services/feedback_service.cpp
     src/services/profile_builder.cpp
     src/services/rating_service.cpp
     src/services/recommendation_service.cpp
@@ -81,7 +84,10 @@ add_library(cfrc_ui STATIC
     src/app.cpp
     src/ui/chart.cpp
     src/ui/commands.cpp
+    src/ui/config_commands.cpp
+    src/ui/feedback_commands.cpp
     src/ui/format.cpp
+    src/ui/preferences_commands.cpp
     src/ui/tui.cpp
 )
 target_link_libraries(cfrc_ui PUBLIC cfrc_core CLI11::CLI11)
@@ -101,6 +107,7 @@ add_executable(unit_tests
     tests/cache_test.cpp
     tests/cli_test.cpp
     tests/config_test.cpp
+    tests/feedback_test.cpp
     tests/rating_test.cpp
     tests/recommendation_test.cpp
     tests/sync_test.cpp
