@@ -167,9 +167,18 @@ TEST_CASE("Config path resolution honors custom path and environment", "[config]
     REQUIRE(cfrc::ConfigManager::resolve_path("/tmp/explicit.toml") == fs::path("/tmp/explicit.toml"));
     REQUIRE(cfrc::ConfigManager::resolve_path() == fs::path("/tmp/from-env.toml"));
 
+#ifdef _WIN32
+    ScopedEnv clear_config("CFRC_CONFIG", nullptr);
+    ScopedEnv appdata("APPDATA", "C:\\cfrc-test\\AppData\\Roaming");
+    REQUIRE(
+        cfrc::ConfigManager::resolve_path() ==
+        fs::path("C:\\cfrc-test\\AppData\\Roaming") / "cfrc" / "config.toml"
+    );
+#else
     ScopedEnv xdg("XDG_CONFIG_HOME", "/tmp/xdg-test");
     REQUIRE(cfrc::ConfigManager::resolve_path() == fs::path("/tmp/from-env.toml"));
 
     ScopedEnv clear_config("CFRC_CONFIG", nullptr);
     REQUIRE(cfrc::ConfigManager::resolve_path() == fs::path("/tmp/xdg-test/cfrc/config.toml"));
+#endif
 }
