@@ -13,6 +13,7 @@ struct Problem {
     std::string name;
     std::optional<int> rating;
     std::vector<std::string> tags;
+    int solved_count = 0;
 
     std::string key() const {
         return std::to_string(contest_id) + "/" + index;

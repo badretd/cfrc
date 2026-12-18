@@ -2,7 +2,9 @@
 #include "cfrc/ui/chart.hpp"
 #include "cfrc/infra/codeforces.hpp"
 #include "cfrc/domain/rating.hpp"
+#include "cfrc/domain/recommendation.hpp"
 #include "cfrc/services/rating_service.hpp"
+#include "cfrc/services/recommendation_service.hpp"
 #include "cfrc/services/sync_service.hpp"
 #include "cfrc/ui/format.hpp"
 
@@ -10,6 +12,8 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
@@ -319,6 +323,169 @@ void setup_sync_command(CLI::App& app, const GlobalOptions& global_opts) {
               << source_text(result.problems_from_cache, result.problems_stale) << ")\n";
     std::cout << "Submissions: " << result.submission_count << " ("
               << source_text(result.submissions_from_cache, result.submissions_stale) << ")\n";
+  });
+}
+
+void setup_recommend_command(CLI::App& app, const GlobalOptions& global_opts) {
+  struct RecommendCliOptions {
+    std::string handle;
+    int limit = 10;
+    int min_rating = 0;
+    int max_rating = 0;
+    std::string tags;
+    std::string exclude_tags;
+    bool explain = false;
+    bool refresh = false;
+  };
+  auto opts = std::make_shared<RecommendCliOptions>();
+
+  auto* sub = app.add_subcommand("recommend", "Recommend Codeforces problems for practice");
+  sub->fallthrough();
+  sub->add_option("-u,--handle", opts->handle, "Codeforces handle (defaults to config)");
+  sub->add_option("-n,--limit", opts->limit, "Number of recommendations")->check(CLI::PositiveNumber);
+  sub->add_option("--min-rating", opts->min_rating, "Minimum problem rating")->check(CLI::NonNegativeNumber);
+  sub->add_option("--max-rating", opts->max_rating, "Maximum problem rating")->check(CLI::NonNegativeNumber);
+  sub->add_option("--tags", opts->tags, "Only include problems matching any of these comma-separated tags");
+  sub->add_option("--exclude-tags", opts->exclude_tags, "Exclude problems with any of these comma-separated tags");
+  sub->add_flag("--explain", opts->explain, "Show recommendation reasons");
+  sub->add_flag("--refresh", opts->refresh, "Refresh data from Codeforces before recommending");
+
+  sub->callback([opts, &global_opts]() {
+    const Config& cfg = global_opts.get_config();
+    const std::string handle = !opts->handle.empty()
+      ? opts->handle
+      : cfg.handle.value_or("");
+
+    if (handle.empty()) {
+      throw ConfigError(
+        "No Codeforces handle configured. Run `cfrc init -u <handle>` or pass --handle."
+      );
+    }
+    if (opts->min_rating > 0 && opts->max_rating > 0 && opts->min_rating > opts->max_rating) {
+      throw ConfigError("--min-rating must be <= --max-rating");
+    }
+
+    auto parse_tags = [](const std::string& raw) {
+      std::vector<std::string> result;
+      std::size_t start = 0;
+      while (start <= raw.size()) {
+        const auto comma = raw.find(',', start);
+        const auto end = comma == std::string::npos ? raw.size() : comma;
+        std::string item = raw.substr(start, end - start);
+        const auto first = item.find_first_not_of(" \t\r\n");
+        const auto last = item.find_last_not_of(" \t\r\n");
+        if (first != std::string::npos) {
+          item = item.substr(first, last - first + 1);
+          std::transform(item.begin(), item.end(), item.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+          });
+          if (!item.empty()) {
+            result.push_back(std::move(item));
+          }
+        }
+        if (comma == std::string::npos) {
+          break;
+        }
+        start = comma + 1;
+      }
+      return result;
+    };
+
+    RecommendationRequest request;
+    request.refresh = opts->refresh;
+    request.filters.limit = static_cast<std::size_t>(opts->limit);
+    if (opts->min_rating > 0) {
+      request.filters.min_rating = opts->min_rating;
+    }
+    if (opts->max_rating > 0) {
+      request.filters.max_rating = opts->max_rating;
+    }
+    request.filters.include_tags = parse_tags(opts->tags);
+    request.filters.exclude_tags = parse_tags(opts->exclude_tags);
+    request.filters.explain = opts->explain;
+
+    const auto result = generate_recommendations(cfg, handle, request);
+
+    if (global_opts.json) {
+      nlohmann::json output;
+      output["handle"] = handle;
+      output["profile"] = {
+        {"rating", result.profile.rating},
+        {"rated_contests", result.profile.rated_contests},
+        {"submissions", result.profile.submission_count},
+        {"solved", result.profile.solved_count},
+      };
+      output["recommendations"] = nlohmann::json::array();
+      for (std::size_t i = 0; i < result.recommendations.size(); ++i) {
+        const auto& rec = result.recommendations[i];
+        nlohmann::json item;
+        item["rank"] = i + 1;
+        item["contest_id"] = rec.problem.contest_id;
+        item["index"] = rec.problem.index;
+        item["name"] = rec.problem.name;
+        item["rating"] = rec.problem.rating ? nlohmann::json(*rec.problem.rating) : nlohmann::json(nullptr);
+        item["tags"] = rec.problem.tags;
+        item["solved_count"] = rec.problem.solved_count;
+        item["url"] = "https://codeforces.com/problemset/problem/" +
+          std::to_string(rec.problem.contest_id) + "/" + rec.problem.index;
+        item["score"] = rec.score;
+        item["predicted_solve_probability"] = rec.predicted_solve_probability;
+        item["breakdown"] = {
+          {"difficulty_fit", rec.breakdown.difficulty_fit},
+          {"weakness", rec.breakdown.weakness},
+          {"exploration", rec.breakdown.exploration},
+          {"revisit", rec.breakdown.revisit},
+          {"quality", rec.breakdown.quality},
+          {"fatigue_penalty", rec.breakdown.fatigue_penalty},
+          {"diversity_penalty", rec.breakdown.diversity_penalty},
+        };
+        item["reasons"] = rec.reasons;
+        output["recommendations"].push_back(std::move(item));
+      }
+      std::cout << output.dump(2) << '\n';
+      return;
+    }
+
+    std::cout << handle << "  \xC2\xB7  " << result.profile.rating
+              << "  \xC2\xB7  " << result.profile.solved_count << " solved\n";
+    if (result.recommendations.empty()) {
+      std::cout << "No matching problems found. Try wider filters or run `cfrc sync --force`.\n";
+      return;
+    }
+    std::cout << '\n';
+
+    const bool use_color = !global_opts.no_color && stdout_is_tty();
+    for (std::size_t i = 0; i < result.recommendations.size(); ++i) {
+      const auto& rec = result.recommendations[i];
+      const std::string rank = ui::pad_left(std::to_string(i + 1), 2);
+      const std::string problem_id = std::to_string(rec.problem.contest_id) + rec.problem.index;
+      const std::string rating = rec.problem.rating ? std::to_string(*rec.problem.rating) : "-";
+      std::cout << colorize(rank, kAnsiGreen, use_color) << "  "
+                << colorize(problem_id, kAnsiBold, use_color) << "  "
+                << rec.problem.name << "  "
+                << colorize("[" + rating + "]", kAnsiDim, use_color) << '\n';
+      std::cout << "    " << rec.problem.tags.size() << " tags";
+      if (!rec.problem.tags.empty()) {
+        std::cout << ": ";
+        for (std::size_t t = 0; t < rec.problem.tags.size(); ++t) {
+          if (t > 0) {
+            std::cout << ", ";
+          }
+          std::cout << rec.problem.tags[t];
+        }
+      }
+      std::cout << "  \xC2\xB7  solve "
+                << static_cast<int>(std::lround(rec.predicted_solve_probability * 100.0))
+                << "%  \xC2\xB7  score " << std::fixed << std::setprecision(2) << rec.score << '\n';
+      std::cout << "    https://codeforces.com/problemset/problem/"
+                << rec.problem.contest_id << "/" << rec.problem.index << '\n';
+      if (opts->explain) {
+        for (const auto& reason : rec.reasons) {
+          std::cout << "    - " << reason << '\n';
+        }
+      }
+      std::cout << '\n';
+    }
   });
 }
 

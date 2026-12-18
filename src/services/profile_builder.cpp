@@ -1,0 +1,121 @@
+#include "cfrc/services/profile_builder.hpp"
+
+#include <algorithm>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace cfrc {
+
+namespace {
+
+constexpr double kSkillUpdateRate = 0.35;
+constexpr double kConfidencePrior = 5.0;
+
+std::string submission_problem_key(const Submission& submission) {
+    return std::to_string(submission.contest_id) + "/" + submission.problem_index;
+}
+
+} // namespace
+
+UserProfile build_user_profile(
+    const std::string& handle,
+    const std::vector<RatingChange>& rating_history,
+    const std::vector<Submission>& submissions,
+    const std::vector<Problem>& problems,
+    const std::optional<int>& fallback_rating
+) {
+    UserProfile profile;
+    profile.handle = handle;
+    profile.submission_count = submissions.size();
+    profile.rated_contests = rating_history.size();
+
+    if (!rating_history.empty()) {
+        profile.rating = rating_history.back().new_rating;
+        profile.last_contest_time = rating_history.back().update_time_seconds;
+    } else if (fallback_rating) {
+        profile.rating = *fallback_rating;
+    } else {
+        profile.rating = 1200;
+    }
+
+    std::unordered_map<std::string, const Problem*> problem_by_key;
+    problem_by_key.reserve(problems.size());
+    for (const auto& problem : problems) {
+        problem_by_key.emplace(problem.key(), &problem);
+    }
+
+    for (const auto& submission : submissions) {
+        const std::string key = submission_problem_key(submission);
+        profile.attempt_counts[key] += 1;
+        const auto it = profile.last_attempt_time.find(key);
+        if (it == profile.last_attempt_time.end() ||
+            submission.creation_time_seconds > it->second) {
+            profile.last_attempt_time[key] = submission.creation_time_seconds;
+        }
+        if (submission.solved()) {
+            profile.solved_keys.insert(key);
+        }
+    }
+    profile.solved_count = profile.solved_keys.size();
+
+    struct AttemptedProblem {
+        std::int64_t last_time = 0;
+        const Problem* problem = nullptr;
+        bool solved = false;
+    };
+    std::vector<AttemptedProblem> attempted;
+    attempted.reserve(profile.attempt_counts.size());
+
+    for (const auto& [key, attempts] : profile.attempt_counts) {
+        (void)attempts;
+        const auto problem_it = problem_by_key.find(key);
+        if (problem_it == problem_by_key.end()) {
+            continue;
+        }
+        const Problem* problem = problem_it->second;
+        if (!problem->rating.has_value()) {
+            continue;
+        }
+        AttemptedProblem item;
+        item.last_time = profile.last_attempt_time[key];
+        item.problem = problem;
+        item.solved = profile.solved_keys.contains(key);
+        attempted.push_back(item);
+    }
+
+    std::sort(attempted.begin(), attempted.end(), [](const AttemptedProblem& lhs, const AttemptedProblem& rhs) {
+        if (lhs.last_time != rhs.last_time) {
+            return lhs.last_time < rhs.last_time;
+        }
+        return lhs.problem->key() < rhs.problem->key();
+    });
+
+    for (const auto& item : attempted) {
+        const Problem& problem = *item.problem;
+        for (const auto& tag : problem.tags) {
+            auto& skill = profile.tags[tag];
+            if (skill.tag.empty()) {
+                skill.tag = tag;
+                skill.skill = static_cast<double>(profile.rating);
+            }
+
+            const double predicted = solve_probability(skill.skill, *problem.rating);
+            const double outcome = item.solved ? 1.0 : 0.0;
+            skill.skill += kSkillUpdateRate * (outcome - predicted) * kSkillRatingScale;
+            skill.skill = std::clamp(skill.skill, 0.0, 4500.0);
+            skill.attempts += 1;
+            if (item.solved) {
+                skill.solved += 1;
+            }
+            skill.last_attempt_time = std::max(skill.last_attempt_time, item.last_time);
+            skill.confidence = static_cast<double>(skill.attempts) /
+                (static_cast<double>(skill.attempts) + kConfidencePrior);
+        }
+    }
+
+    return profile;
+}
+
+} // namespace cfrc

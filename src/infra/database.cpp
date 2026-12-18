@@ -177,6 +177,7 @@ CREATE TABLE IF NOT EXISTS problems (
     problem_index TEXT NOT NULL,
     name TEXT NOT NULL,
     rating INTEGER,
+    solved_count INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (contest_id, problem_index)
 );
 
@@ -205,7 +206,39 @@ CREATE INDEX IF NOT EXISTS idx_submissions_handle_time
     ON submissions(handle, creation_time_seconds DESC);
 CREATE INDEX IF NOT EXISTS idx_submissions_handle_problem
     ON submissions(handle, contest_id, problem_index);
+
+CREATE TABLE IF NOT EXISTS recommendation_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    handle TEXT NOT NULL,
+    contest_id INTEGER NOT NULL,
+    problem_index TEXT NOT NULL,
+    score REAL NOT NULL,
+    recommended_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_recommendation_history_handle_time
+    ON recommendation_history(handle, recommended_at DESC);
+
+CREATE TABLE IF NOT EXISTS feedback (
+    handle TEXT NOT NULL,
+    contest_id INTEGER NOT NULL,
+    problem_index TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (handle, contest_id, problem_index)
+);
 )SQL";
+
+bool table_has_column(sqlite3* db, const char* table, const char* column) {
+    const std::string sql = std::string("PRAGMA table_info(") + table + ");";
+    Statement statement(db, sql.c_str());
+    while (statement.step()) {
+        if (statement.column_text(1) == column) {
+            return true;
+        }
+    }
+    return false;
+}
 
 } // namespace
 
@@ -255,6 +288,12 @@ CacheDatabase::CacheDatabase(const std::filesystem::path& path) {
         exec_sql(impl_->db, "PRAGMA journal_mode = WAL;");
         exec_sql(impl_->db, "PRAGMA synchronous = NORMAL;");
         exec_sql(impl_->db, kSchemaSql);
+        if (!table_has_column(impl_->db, "problems", "solved_count")) {
+            exec_sql(
+                impl_->db,
+                "ALTER TABLE problems ADD COLUMN solved_count INTEGER NOT NULL DEFAULT 0;"
+            );
+        }
     } catch (...) {
         sqlite3_close(impl_->db);
         delete impl_;
@@ -284,7 +323,8 @@ void CacheDatabase::replace_problems(
 
     Statement insert_problem(
         impl_->db,
-        "INSERT INTO problems(contest_id, problem_index, name, rating) VALUES(?, ?, ?, ?);"
+        "INSERT INTO problems(contest_id, problem_index, name, rating, solved_count) "
+        "VALUES(?, ?, ?, ?, ?);"
     );
     Statement insert_tag(
         impl_->db,
@@ -301,6 +341,7 @@ void CacheDatabase::replace_problems(
         } else {
             insert_problem.bind_null(4);
         }
+        insert_problem.bind(5, problem.solved_count);
         insert_problem.step();
 
         for (const auto& tag : problem.tags) {
@@ -323,7 +364,7 @@ std::vector<Problem> CacheDatabase::load_problems() const {
     {
         Statement statement(
             impl_->db,
-            "SELECT contest_id, problem_index, name, rating "
+            "SELECT contest_id, problem_index, name, rating, solved_count "
             "FROM problems ORDER BY contest_id, problem_index;"
         );
         while (statement.step()) {
@@ -334,6 +375,7 @@ std::vector<Problem> CacheDatabase::load_problems() const {
             if (!statement.column_is_null(3)) {
                 problem.rating = statement.column_int(3);
             }
+            problem.solved_count = statement.column_int(4);
             index_by_key.emplace(problem.key(), problems.size());
             problems.push_back(std::move(problem));
         }

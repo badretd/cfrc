@@ -30,6 +30,9 @@ TEST_CASE("sync command caches problems and submissions in SQLite", "[cli][sync]
                  "tags": ["dp"]},
                 {"contestId": 3, "index": "C", "name": "Unrated Problem",
                  "tags": []}
+            ],
+            "problemStatistics": [
+                {"contestId": 1, "index": "A", "solvedCount": 12345}
             ]
         }
     })";
@@ -94,6 +97,7 @@ TEST_CASE("sync command caches problems and submissions in SQLite", "[cli][sync]
     REQUIRE(problems.size() == 3);
     REQUIRE(problems[0].contest_id == 1);
     REQUIRE(problems[0].rating == 800);
+    REQUIRE(problems[0].solved_count == 12345);
     REQUIRE(problems[0].tags == std::vector<std::string>{"implementation", "math"});
     REQUIRE_FALSE(problems[2].rating.has_value());
 

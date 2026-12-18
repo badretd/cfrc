@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -260,6 +261,24 @@ std::vector<Problem> fetch_problemset(
 
     std::vector<Problem> problems;
     problems.reserve(result["problems"].size());
+
+    std::unordered_map<std::string, int> solved_counts;
+    if (result.contains("problemStatistics") && result["problemStatistics"].is_array()) {
+        for (const auto& item : result["problemStatistics"]) {
+            if (!item.is_object()) {
+                continue;
+            }
+            if (!item.contains("contestId") || !item["contestId"].is_number_integer() ||
+                !item.contains("index") || !item["index"].is_string() ||
+                !item.contains("solvedCount") || !item["solvedCount"].is_number_integer()) {
+                continue;
+            }
+            const std::string key = std::to_string(item["contestId"].get<int>()) + "/" +
+                item["index"].get<std::string>();
+            solved_counts[key] = item["solvedCount"].get<int>();
+        }
+    }
+
     for (const auto& item : result["problems"]) {
         if (!item.is_object()) {
             throw CodeforcesApiError("Codeforces API returned an invalid problem record");
@@ -286,6 +305,11 @@ std::vector<Problem> fetch_problemset(
                 }
                 problem.tags.push_back(tag.get<std::string>());
             }
+        }
+
+        const auto stat_it = solved_counts.find(problem.key());
+        if (stat_it != solved_counts.end()) {
+            problem.solved_count = stat_it->second;
         }
 
         problems.push_back(std::move(problem));

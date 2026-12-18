@@ -57,12 +57,15 @@ find_package(SQLite3 REQUIRED)
 
 add_library(cfrc_core STATIC
     src/domain/rating.cpp
+    src/domain/recommendation.cpp
     src/infra/cache.cpp
     src/infra/codeforces.cpp
     src/infra/config.cpp
     src/infra/database.cpp
     src/infra/env.cpp
+    src/services/profile_builder.cpp
     src/services/rating_service.cpp
+    src/services/recommendation_service.cpp
     src/services/sync_service.cpp
 )
 target_include_directories(cfrc_core PUBLIC include)
@@ -99,6 +102,7 @@ add_executable(unit_tests
     tests/cli_test.cpp
     tests/config_test.cpp
     tests/rating_test.cpp
+    tests/recommendation_test.cpp
     tests/sync_test.cpp
 )
 target_link_libraries(unit_tests PRIVATE cfrc_ui Catch2::Catch2WithMain)
