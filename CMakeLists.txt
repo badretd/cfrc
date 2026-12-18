@@ -67,6 +67,7 @@ add_library(cfrc_core STATIC
     src/infra/env.cpp
     src/services/data_service.cpp
     src/services/feedback_service.cpp
+    src/services/preferences_service.cpp
     src/services/profile_builder.cpp
     src/services/rating_service.cpp
     src/services/recommendation_service.cpp

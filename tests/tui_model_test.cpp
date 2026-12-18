@@ -4,6 +4,10 @@
 #include "cfrc/ui/browser.hpp"
 #include "cfrc/ui/tui_model.hpp"
 
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
 TEST_CASE("TUI list selection and scrolling stay in bounds", "[tui]") {
     cfrc::ui::TuiListState state;
     cfrc::ui::clamp_list(state, 0, 5);
@@ -37,9 +41,51 @@ TEST_CASE("TUI list selection and scrolling stay in bounds", "[tui]") {
 TEST_CASE("TUI tab cycling wraps correctly", "[tui]") {
     REQUIRE(cfrc::ui::next_tab(0, 1) == 1);
     REQUIRE(cfrc::ui::next_tab(1, 1) == 2);
-    REQUIRE(cfrc::ui::next_tab(2, 1) == 0);
-    REQUIRE(cfrc::ui::next_tab(0, -1) == 2);
+    REQUIRE(cfrc::ui::next_tab(2, 1) == 3);
+    REQUIRE(cfrc::ui::next_tab(5, 1) == 0);
+    REQUIRE(cfrc::ui::next_tab(0, -1) == 5);
     REQUIRE(cfrc::ui::next_tab(1, -1) == 0);
+}
+
+TEST_CASE("TUI problem and submission filters work", "[tui]") {
+    const cfrc::Problem p1{1, "A", "Binary Search", 1200, {"binary search"}, 100};
+    const cfrc::Problem p2{2, "B", "Math", 1500, {"math"}, 100};
+
+    std::unordered_set<std::string> solved{"1/A"};
+    std::unordered_map<std::string, int> attempts{{"1/A", 1}, {"2/B", 2}};
+
+    REQUIRE(cfrc::ui::problem_matches(p1, solved, attempts, cfrc::ui::ProblemFilter::All, ""));
+    REQUIRE(cfrc::ui::problem_matches(p2, solved, attempts, cfrc::ui::ProblemFilter::Unsolved, ""));
+    REQUIRE_FALSE(cfrc::ui::problem_matches(p1, solved, attempts, cfrc::ui::ProblemFilter::Unsolved, ""));
+    REQUIRE(cfrc::ui::problem_matches(p1, solved, attempts, cfrc::ui::ProblemFilter::Solved, ""));
+    REQUIRE(cfrc::ui::problem_matches(p2, solved, attempts, cfrc::ui::ProblemFilter::Attempted, ""));
+    REQUIRE(cfrc::ui::problem_matches(p1, solved, attempts, cfrc::ui::ProblemFilter::All, "binary search"));
+    REQUIRE(cfrc::ui::problem_matches(p2, solved, attempts, cfrc::ui::ProblemFilter::All, "2b"));
+    REQUIRE_FALSE(cfrc::ui::problem_matches(p2, solved, attempts, cfrc::ui::ProblemFilter::All, "dp"));
+
+    const std::vector<cfrc::Submission> submissions = {
+        {1, 1, "A", "OK", 100},
+        {2, 2, "B", "WRONG_ANSWER", 200},
+    };
+    const auto all = cfrc::ui::filter_submissions(submissions, cfrc::ui::SubmissionFilter::All);
+    REQUIRE(all.size() == 2);
+    REQUIRE(all[0] == 1);
+    REQUIRE(all[1] == 0);
+    REQUIRE(cfrc::ui::filter_submissions(submissions, cfrc::ui::SubmissionFilter::Solved) ==
+            std::vector<std::size_t>{0});
+    REQUIRE(cfrc::ui::filter_submissions(submissions, cfrc::ui::SubmissionFilter::Failed) ==
+            std::vector<std::size_t>{1});
+
+    const auto stats = cfrc::ui::compute_topic_stats(
+        submissions,
+        {p1, p2}
+    );
+    REQUIRE(stats.size() == 2);
+    REQUIRE(stats[0].tag == "math");
+    REQUIRE(stats[0].attempts == 1);
+    REQUIRE(stats[0].solved == 0);
+    REQUIRE(stats[1].tag == "binary search");
+    REQUIRE(stats[1].solved == 1);
 }
 
 TEST_CASE("Problem URLs are generated correctly", "[tui]") {
