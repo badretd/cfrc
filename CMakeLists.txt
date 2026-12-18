@@ -101,6 +101,9 @@ add_library(cfrc_core STATIC
     src/services/sync_service.cpp
 )
 target_include_directories(cfrc_core PUBLIC include)
+if(WIN32)
+    target_compile_definitions(cfrc_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
 target_link_libraries(cfrc_core PUBLIC
     spdlog::spdlog
     cpr::cpr
