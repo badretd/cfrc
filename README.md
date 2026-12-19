@@ -7,7 +7,7 @@
 - Codeforces handle initialization with rating and timezone detection
 - Rating history graph and contest table
 - SQLite cache for problems, tags, submissions, feedback, recommendation history, and sessions
-- Session mode (Phase 1): watch a solution file, record edits, and keep snapshots
+- Session mode: background/foreground file tracking, multi-problem sessions, submission sync, timeline charts, snapshots and retention modes
 - Personalized problem recommendations:
   - topic skill estimation
   - difficulty learning zone
@@ -71,7 +71,7 @@ cfrc rating --last 15
 cfrc rating --table
 cfrc rating --ascii
 
-# Sync cached data
+# Sync cached data (also links cached submissions to all sessions)
 cfrc sync
 cfrc sync --force
 
@@ -106,13 +106,26 @@ cfrc config path
 cfrc config show
 cfrc config validate
 
-# Sessions (foreground watcher; stop with Ctrl+C or `cfrc session stop`)
+# Sessions (background watcher by default; use --foreground to block)
 cfrc session start 1873E --file ./main.cpp
+cfrc session start --map 1873E=./e.cpp --map 1874B=./b.cpp
+cfrc session start 1873E 1874B --dir ./solutions
+cfrc session add <session-id> --problem 1875C --file ./c.cpp
+
+# One file for many problems: add/switch the active problem segment
+cfrc session start 1873E --file ./scratch.cpp
+cfrc session add <session-id> --problem 1874B --file ./scratch.cpp
+cfrc session switch <session-id> 1875C --file ./scratch.cpp
 cfrc session status
-cfrc session snapshot
-cfrc session stop
+cfrc session snapshot <session-id> --latest
+cfrc session snapshot <session-id> --latest --diff
+cfrc session stop --retention submissions
+cfrc session sync <session-id>
+cfrc session show <session-id> --segments
+cfrc session snapshots <session-id>
+cfrc session save <session-id> --mode activity
+cfrc session delete <session-id> --force
 cfrc session list
-cfrc session status --id <session-id>
 
 # Data management
 cfrc data status
@@ -172,6 +185,7 @@ snapshot_on_save = true
 snapshot_interval_minutes = 5
 max_snapshots = 100
 idle_threshold_seconds = 120
+watcher_timeout_seconds = 30
 default_retention = "all"
 
 [preferences]

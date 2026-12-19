@@ -7,6 +7,7 @@
 #include "cfrc/domain/recommendation.hpp"
 #include "cfrc/services/rating_service.hpp"
 #include "cfrc/services/recommendation_service.hpp"
+#include "cfrc/services/session_service.hpp"
 #include "cfrc/services/sync_service.hpp"
 #include "cfrc/ui/format.hpp"
 
@@ -293,6 +294,7 @@ void setup_sync_command(CLI::App& app, const GlobalOptions& global_opts) {
     SyncOptions sync_options;
     sync_options.force = opts->force;
     const auto result = sync_codeforces_data(cfg, handle, sync_options);
+    const auto session_sync = sync_all_sessions_from_cached_submissions(cfg, handle);
 
     auto source_text = [](bool from_cache, bool stale) {
       if (!from_cache) {
@@ -316,6 +318,10 @@ void setup_sync_command(CLI::App& app, const GlobalOptions& global_opts) {
         {"stale", result.submissions_stale},
         {"fetched_at", result.submissions_fetched_at},
       };
+      output["sessions"] = {
+        {"updated", session_sync.sessions_updated},
+        {"submissions", session_sync.session_submissions},
+      };
       std::cout << output.dump(2) << '\n';
       return;
     }
@@ -325,6 +331,8 @@ void setup_sync_command(CLI::App& app, const GlobalOptions& global_opts) {
               << source_text(result.problems_from_cache, result.problems_stale) << ")\n";
     std::cout << "Submissions: " << result.submission_count << " ("
               << source_text(result.submissions_from_cache, result.submissions_stale) << ")\n";
+    std::cout << "Session submissions: " << session_sync.session_submissions
+              << " linked across " << session_sync.sessions_updated << " updated session(s)\n";
   });
 }
 

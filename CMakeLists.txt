@@ -125,6 +125,7 @@ add_library(cfrc_ui STATIC
     src/ui/feedback_commands.cpp
     src/ui/format.cpp
     src/ui/preferences_commands.cpp
+    src/ui/session_chart.cpp
     src/ui/session_commands.cpp
     src/ui/tui.cpp
     src/ui/tui_model.cpp

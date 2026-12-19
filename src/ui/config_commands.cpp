@@ -68,6 +68,7 @@ void setup_config_command(CLI::App& app, const GlobalOptions& global_opts) {
                 {"max_snapshot_bytes", cfg.session.max_snapshot_bytes},
                 {"idle_threshold_seconds", cfg.session.idle_threshold_seconds},
                 {"idle_auto_stop_minutes", cfg.session.idle_auto_stop_minutes},
+                {"watcher_timeout_seconds", cfg.session.watcher_timeout_seconds},
                 {"sync_grace_seconds", cfg.session.sync_grace_seconds},
                 {"auto_sync_on_stop", cfg.session.auto_sync_on_stop},
                 {"auto_sync_interval_seconds", cfg.session.auto_sync_interval_seconds},

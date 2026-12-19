@@ -7,6 +7,7 @@
 #include <charconv>
 #include <iomanip>
 #include <limits>
+#include <set>
 #include <sstream>
 #include <unordered_map>
 
@@ -455,16 +456,19 @@ TimeAccounting compute_time_accounting(
     return result;
 }
 
-SessionSummary compute_session_summary(
-    const Session& session,
+namespace {
+
+SessionSummary summarize_filtered(
+    std::int64_t started_at,
+    std::int64_t ended_at,
     const std::vector<SessionEvent>& events,
     const std::vector<SessionFile>& files,
     std::size_t snapshot_count,
     std::int64_t idle_threshold_seconds
 ) {
     SessionSummary summary;
-    const std::int64_t ended_at = session.ended_at.value_or(session.started_at);
-    summary.duration_seconds = std::max<std::int64_t>(0, ended_at - session.started_at);
+    ended_at = std::max(started_at, ended_at);
+    summary.duration_seconds = std::max<std::int64_t>(0, ended_at - started_at);
     summary.snapshot_count = snapshot_count;
 
     std::vector<std::int64_t> activity_times;
@@ -489,7 +493,7 @@ SessionSummary compute_session_summary(
 
     const auto accounting = compute_time_accounting(
         std::move(activity_times),
-        session.started_at,
+        started_at,
         ended_at,
         idle_threshold_seconds
     );
@@ -502,6 +506,242 @@ SessionSummary compute_session_summary(
         summary.end_lines += file.end_lines;
     }
     return summary;
+}
+
+} // namespace
+
+SessionSummary compute_session_summary(
+    const Session& session,
+    const std::vector<SessionEvent>& events,
+    const std::vector<SessionFile>& files,
+    std::size_t snapshot_count,
+    std::int64_t idle_threshold_seconds
+) {
+    const std::int64_t ended_at = session.ended_at.value_or(session.started_at);
+    return summarize_filtered(
+        session.started_at,
+        ended_at,
+        events,
+        files,
+        snapshot_count,
+        idle_threshold_seconds
+    );
+}
+
+SessionSummary compute_segment_summary(
+    const SessionSegment& segment,
+    const std::vector<SessionEvent>& events,
+    const std::vector<SessionFile>& files,
+    std::size_t snapshot_count,
+    std::int64_t idle_threshold_seconds
+) {
+    std::set<int> segment_file_ids;
+    for (const auto& event : events) {
+        if (event.segment_id && *event.segment_id == segment.id && event.file_id) {
+            segment_file_ids.insert(*event.file_id);
+        }
+    }
+    std::vector<SessionFile> segment_files;
+    for (const auto& file : files) {
+        if ((file.segment_id && *file.segment_id == segment.id) ||
+            segment_file_ids.count(file.id) != 0) {
+            segment_files.push_back(file);
+        }
+    }
+    std::vector<SessionEvent> segment_events;
+    for (const auto& event : events) {
+        bool belongs = false;
+        if (event.segment_id) {
+            belongs = *event.segment_id == segment.id;
+        } else if (event.file_id) {
+            for (const auto& file : segment_files) {
+                if (file.id == *event.file_id) {
+                    belongs = true;
+                    break;
+                }
+            }
+        }
+        if (belongs) {
+            segment_events.push_back(event);
+        }
+    }
+
+    std::int64_t ended_at = segment.ended_at.value_or(segment.started_at);
+    for (const auto& event : segment_events) {
+        ended_at = std::max(ended_at, event.ts);
+    }
+    for (const auto& file : segment_files) {
+        ended_at = std::max(ended_at, file.last_seen);
+    }
+    return summarize_filtered(
+        segment.started_at,
+        ended_at,
+        segment_events,
+        segment_files,
+        snapshot_count,
+        idle_threshold_seconds
+    );
+}
+
+SessionSubmissionStats compute_submission_stats(
+    const Session& session,
+    const std::vector<SessionSubmission>& submissions
+) {
+    SessionSubmissionStats stats;
+    for (const auto& submission : submissions) {
+        ++stats.submission_count;
+        if (submission.solved()) {
+            ++stats.ok_count;
+        }
+        const std::int64_t offset = std::max<std::int64_t>(
+            0,
+            submission.creation_time_seconds - session.started_at
+        );
+        if (!stats.first_submission_offset_seconds ||
+            offset < *stats.first_submission_offset_seconds) {
+            stats.first_submission_offset_seconds = offset;
+        }
+        if (!stats.last_submission_offset_seconds ||
+            offset > *stats.last_submission_offset_seconds) {
+            stats.last_submission_offset_seconds = offset;
+        }
+        if (submission.solved() &&
+            (!stats.first_ok_offset_seconds || offset < *stats.first_ok_offset_seconds)) {
+            stats.first_ok_offset_seconds = offset;
+        }
+    }
+    stats.solved = stats.ok_count > 0;
+    return stats;
+}
+
+std::int64_t choose_session_bucket_seconds(std::int64_t duration_seconds) {
+    if (duration_seconds <= 10 * 60) {
+        return 10;
+    }
+    if (duration_seconds <= 30 * 60) {
+        return 30;
+    }
+    if (duration_seconds <= 60 * 60) {
+        return 60;
+    }
+    if (duration_seconds <= 3 * 60 * 60) {
+        return 5 * 60;
+    }
+    return 15 * 60;
+}
+
+SessionTimeline build_session_timeline(
+    const Session& session,
+    const std::vector<SessionEvent>& events,
+    const std::vector<SessionSubmission>& submissions,
+    const std::vector<SessionSnapshot>& snapshots,
+    std::int64_t bucket_seconds,
+    std::int64_t idle_threshold_seconds
+) {
+    SessionTimeline timeline;
+    timeline.started_at = session.started_at;
+
+    std::int64_t max_ts = session.started_at;
+    for (const auto& event : events) {
+        max_ts = std::max(max_ts, event.ts);
+    }
+    for (const auto& submission : submissions) {
+        max_ts = std::max(max_ts, submission.creation_time_seconds);
+    }
+    for (const auto& snapshot : snapshots) {
+        max_ts = std::max(max_ts, snapshot.ts);
+    }
+    timeline.ended_at = session.ended_at.value_or(max_ts);
+    if (timeline.ended_at < timeline.started_at) {
+        timeline.ended_at = timeline.started_at;
+    }
+
+    const std::int64_t duration = timeline.ended_at - timeline.started_at;
+    timeline.bucket_seconds = bucket_seconds > 0
+        ? bucket_seconds
+        : choose_session_bucket_seconds(duration);
+    if (timeline.bucket_seconds <= 0) {
+        timeline.bucket_seconds = 10;
+    }
+
+    const std::int64_t bucket_count =
+        std::max<std::int64_t>(1, (duration + timeline.bucket_seconds - 1) / timeline.bucket_seconds);
+    timeline.buckets.assign(static_cast<std::size_t>(bucket_count), SessionBucket{});
+    for (std::size_t i = 0; i < timeline.buckets.size(); ++i) {
+        timeline.buckets[i].start_time =
+            timeline.started_at + static_cast<std::int64_t>(i) * timeline.bucket_seconds;
+        timeline.buckets[i].idle = true;
+    }
+
+    auto bucket_index = [&](std::int64_t ts) -> std::size_t {
+        if (ts <= timeline.started_at) {
+            return 0;
+        }
+        const std::int64_t index = (ts - timeline.started_at) / timeline.bucket_seconds;
+        return static_cast<std::size_t>(std::clamp<std::int64_t>(
+            index,
+            0,
+            static_cast<std::int64_t>(timeline.buckets.size()) - 1
+        ));
+    };
+
+    std::vector<std::int64_t> activity_times;
+    for (const auto& event : events) {
+        if (event.kind == SessionEventKind::Change) {
+            auto& bucket = timeline.buckets[bucket_index(event.ts)];
+            ++bucket.edits;
+            bucket.added_lines += event.added_lines;
+            bucket.removed_lines += event.removed_lines;
+            bucket.changed_chars += event.added_chars + event.removed_chars;
+            bucket.idle = false;
+            activity_times.push_back(event.ts);
+        } else if (event.kind == SessionEventKind::Save) {
+            activity_times.push_back(event.ts);
+        }
+    }
+
+    if (!activity_times.empty()) {
+        std::sort(activity_times.begin(), activity_times.end());
+        std::int64_t previous = timeline.started_at;
+        for (std::int64_t ts : activity_times) {
+            const std::int64_t gap = ts - previous;
+            if (gap > idle_threshold_seconds) {
+                timeline.idle_spans.push_back(IdleSpan{previous, ts});
+            }
+            previous = ts;
+        }
+        if (timeline.ended_at - previous > idle_threshold_seconds) {
+            timeline.idle_spans.push_back(IdleSpan{previous, timeline.ended_at});
+        }
+    } else if (duration > idle_threshold_seconds) {
+        timeline.idle_spans.push_back(IdleSpan{timeline.started_at, timeline.ended_at});
+    }
+
+    for (const auto& submission : submissions) {
+        SessionMarker marker;
+        marker.timestamp = submission.creation_time_seconds;
+        marker.label = submission.verdict;
+        marker.id = submission.submission_id;
+        timeline.submissions.push_back(std::move(marker));
+    }
+    std::sort(timeline.submissions.begin(), timeline.submissions.end(),
+        [](const SessionMarker& lhs, const SessionMarker& rhs) {
+            return lhs.timestamp < rhs.timestamp;
+        });
+
+    for (const auto& snapshot : snapshots) {
+        SessionMarker marker;
+        marker.timestamp = snapshot.ts;
+        marker.label = snapshot_trigger_to_string(snapshot.trigger);
+        marker.id = snapshot.id;
+        timeline.snapshots.push_back(std::move(marker));
+    }
+    std::sort(timeline.snapshots.begin(), timeline.snapshots.end(),
+        [](const SessionMarker& lhs, const SessionMarker& rhs) {
+            return lhs.timestamp < rhs.timestamp;
+        });
+
+    return timeline;
 }
 
 std::string detect_language(const std::string& path) {

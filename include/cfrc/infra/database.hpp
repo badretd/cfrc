@@ -121,6 +121,8 @@ public:
     void update_session_status(const std::string& id, SessionStatus status);
     void update_session_watcher(const std::string& id, std::int64_t watcher_pid, std::int64_t heartbeat_at);
     void update_session_retention(const std::string& id, RetentionMode retention);
+    void update_session_mode(const std::string& id, SessionMode mode);
+    void delete_session(const std::string& id);
     void finalize_session(
         const std::string& id,
         SessionStatus status,
@@ -133,6 +135,13 @@ public:
     std::vector<Session> list_sessions(const std::string& handle, std::size_t limit = 50) const;
 
     void insert_session_segment(SessionSegment& segment);
+    void update_session_segment(const SessionSegment& segment);
+    void upsert_session_segment_file(
+        int segment_id,
+        int file_id,
+        std::int64_t start_ts,
+        std::optional<std::int64_t> end_ts = std::nullopt
+    );
     std::vector<SessionSegment> load_session_segments(const std::string& session_id) const;
 
     void insert_session_file(SessionFile& file);
@@ -147,8 +156,14 @@ public:
         const std::string& session_id,
         bool include_content = false
     ) const;
+    std::optional<SessionSnapshot> load_session_snapshot(int id, bool include_content = true) const;
     std::optional<SessionSnapshot> load_latest_session_snapshot(int file_id) const;
+    void update_session_snapshot_content(int id, const std::optional<std::string>& content);
+    void update_session_snapshot_metadata(const SessionSnapshot& snapshot);
     std::size_t count_session_snapshots(const std::string& session_id) const;
+
+    void upsert_session_submission(const SessionSubmission& submission);
+    std::vector<SessionSubmission> load_session_submissions(const std::string& session_id) const;
     std::size_t count_sessions(const std::string& handle) const;
 
     std::size_t count_problems() const;

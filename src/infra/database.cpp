@@ -932,6 +932,19 @@ void CacheDatabase::update_session_retention(const std::string& id, RetentionMod
     statement.step();
 }
 
+void CacheDatabase::update_session_mode(const std::string& id, SessionMode mode) {
+    Statement statement(impl_->db, "UPDATE sessions SET mode = ? WHERE id = ?;");
+    statement.bind(1, session_mode_to_string(mode));
+    statement.bind(2, id);
+    statement.step();
+}
+
+void CacheDatabase::delete_session(const std::string& id) {
+    Statement statement(impl_->db, "DELETE FROM sessions WHERE id = ?;");
+    statement.bind(1, id);
+    statement.step();
+}
+
 void CacheDatabase::finalize_session(
     const std::string& id,
     SessionStatus status,
@@ -1059,6 +1072,53 @@ std::vector<SessionSegment> CacheDatabase::load_session_segments(const std::stri
         segments.push_back(std::move(segment));
     }
     return segments;
+}
+
+void CacheDatabase::update_session_segment(const SessionSegment& segment) {
+    Statement statement(
+        impl_->db,
+        "UPDATE session_segments SET contest_id = ?, problem_index = ?, problem_name = ?, "
+        "problem_rating = ?, problem_tags = ?, label = ?, started_at = ?, ended_at = ?, "
+        "source = ?, confidence = ?, confirmed = ?, status = ? WHERE id = ?;"
+    );
+    bind_optional_int(statement, 1, segment.contest_id);
+    if (!segment.problem_index.empty() || segment.contest_id) {
+        statement.bind(2, segment.problem_index);
+    } else {
+        statement.bind_null(2);
+    }
+    statement.bind(3, segment.problem_name);
+    bind_optional_int(statement, 4, segment.problem_rating);
+    statement.bind(5, nlohmann::json(segment.problem_tags).dump());
+    statement.bind(6, segment.label);
+    statement.bind(7, segment.started_at);
+    bind_optional_int(statement, 8, segment.ended_at);
+    statement.bind(9, segment.source);
+    statement.bind(10, segment.confidence);
+    statement.bind(11, segment.confirmed ? 1 : 0);
+    statement.bind(12, segment.status);
+    statement.bind(13, segment.id);
+    statement.step();
+}
+
+void CacheDatabase::upsert_session_segment_file(
+    int segment_id,
+    int file_id,
+    std::int64_t start_ts,
+    std::optional<std::int64_t> end_ts
+) {
+    Statement statement(
+        impl_->db,
+        "INSERT INTO session_segment_files(segment_id, file_id, start_ts, end_ts) "
+        "VALUES(?, ?, ?, ?) ON CONFLICT(segment_id, file_id) DO UPDATE SET "
+        "start_ts = COALESCE(session_segment_files.start_ts, excluded.start_ts), "
+        "end_ts = excluded.end_ts;"
+    );
+    statement.bind(1, segment_id);
+    statement.bind(2, file_id);
+    statement.bind(3, start_ts);
+    bind_optional_int(statement, 4, end_ts);
+    statement.step();
 }
 
 void CacheDatabase::insert_session_file(SessionFile& file) {
@@ -1286,6 +1346,89 @@ std::optional<SessionSnapshot> CacheDatabase::load_latest_session_snapshot(int f
         return std::nullopt;
     }
     return read_snapshot_row(statement, false);
+}
+
+std::optional<SessionSnapshot> CacheDatabase::load_session_snapshot(int id, bool include_content) const {
+    const std::string sql = include_content
+        ? "SELECT id, session_id, segment_id, file_id, ts, trigger, label, hash, size_bytes, lines, "
+          "content, submission_id, content IS NOT NULL FROM session_snapshots WHERE id = ?;"
+        : "SELECT id, session_id, segment_id, file_id, ts, trigger, label, hash, size_bytes, lines, "
+          "NULL, submission_id, content IS NOT NULL FROM session_snapshots WHERE id = ?;";
+    Statement statement(impl_->db, sql.c_str());
+    statement.bind(1, id);
+    if (!statement.step()) {
+        return std::nullopt;
+    }
+    return read_snapshot_row(statement, include_content);
+}
+
+void CacheDatabase::update_session_snapshot_content(
+    int id,
+    const std::optional<std::string>& content
+) {
+    Statement statement(impl_->db, "UPDATE session_snapshots SET content = ? WHERE id = ?;");
+    if (content) {
+        statement.bind_blob(1, *content);
+    } else {
+        statement.bind_null(1);
+    }
+    statement.bind(2, id);
+    statement.step();
+}
+
+void CacheDatabase::update_session_snapshot_metadata(const SessionSnapshot& snapshot) {
+    Statement statement(
+        impl_->db,
+        "UPDATE session_snapshots SET label = ?, submission_id = ? WHERE id = ?;"
+    );
+    statement.bind(1, snapshot.label);
+    bind_optional_int(statement, 2, snapshot.submission_id);
+    statement.bind(3, snapshot.id);
+    statement.step();
+}
+
+void CacheDatabase::upsert_session_submission(const SessionSubmission& submission) {
+    Statement statement(
+        impl_->db,
+        "INSERT INTO session_submissions(session_id, submission_id, segment_id, verdict, "
+        "creation_time_seconds, source) VALUES(?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(session_id, submission_id) DO UPDATE SET "
+        "segment_id = excluded.segment_id, verdict = excluded.verdict, "
+        "creation_time_seconds = excluded.creation_time_seconds, source = excluded.source;"
+    );
+    statement.bind(1, submission.session_id);
+    statement.bind(2, submission.submission_id);
+    bind_optional_int(statement, 3, submission.segment_id);
+    statement.bind(4, submission.verdict);
+    statement.bind(5, submission.creation_time_seconds);
+    statement.bind(6, submission.source);
+    statement.step();
+}
+
+std::vector<SessionSubmission> CacheDatabase::load_session_submissions(
+    const std::string& session_id
+) const {
+    std::vector<SessionSubmission> submissions;
+    Statement statement(
+        impl_->db,
+        "SELECT session_id, submission_id, segment_id, verdict, creation_time_seconds, source "
+        "FROM session_submissions WHERE session_id = ? "
+        "ORDER BY creation_time_seconds, submission_id;"
+    );
+    statement.bind(1, session_id);
+    while (statement.step()) {
+        SessionSubmission submission;
+        submission.session_id = statement.column_text(0);
+        submission.submission_id = statement.column_int(1);
+        if (!statement.column_is_null(2)) {
+            submission.segment_id = statement.column_int(2);
+        }
+        submission.verdict = statement.column_text(3);
+        submission.creation_time_seconds = statement.column_int64(4);
+        submission.source = statement.column_text(5);
+        submissions.push_back(std::move(submission));
+    }
+    return submissions;
 }
 
 std::size_t CacheDatabase::count_session_snapshots(const std::string& session_id) const {

@@ -31,6 +31,7 @@ struct SessionConfig {
     std::int64_t max_snapshot_bytes = 1024 * 1024;
     int idle_threshold_seconds = 120;
     int idle_auto_stop_minutes = 0;
+    int watcher_timeout_seconds = 30;
     int sync_grace_seconds = 120;
     bool auto_sync_on_stop = true;
     int auto_sync_interval_seconds = 0;

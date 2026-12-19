@@ -354,6 +354,7 @@ Config load_from_table(const toml::table& root, const fs::path& path) {
                 "max_snapshot_bytes",
                 "idle_threshold_seconds",
                 "idle_auto_stop_minutes",
+                "watcher_timeout_seconds",
                 "sync_grace_seconds",
                 "auto_sync_on_stop",
                 "auto_sync_interval_seconds",
@@ -393,6 +394,9 @@ Config load_from_table(const toml::table& root, const fs::path& path) {
         }
         if (auto value = get_integer(*session, "idle_auto_stop_minutes", "session.idle_auto_stop_minutes", path)) {
             cfg.session.idle_auto_stop_minutes = to_int_domain(*value, "session.idle_auto_stop_minutes", path);
+        }
+        if (auto value = get_integer(*session, "watcher_timeout_seconds", "session.watcher_timeout_seconds", path)) {
+            cfg.session.watcher_timeout_seconds = to_int_domain(*value, "session.watcher_timeout_seconds", path);
         }
         if (auto value = get_integer(*session, "sync_grace_seconds", "session.sync_grace_seconds", path)) {
             cfg.session.sync_grace_seconds = to_int_domain(*value, "session.sync_grace_seconds", path);
@@ -660,6 +664,10 @@ void ConfigManager::validate(const Config& cfg) {
         "session.idle_auto_stop_minutes must be between 0 and 1440"
     );
     require(
+        cfg.session.watcher_timeout_seconds >= 1 && cfg.session.watcher_timeout_seconds <= 3600,
+        "session.watcher_timeout_seconds must be between 1 and 3600"
+    );
+    require(
         cfg.session.sync_grace_seconds >= 0 && cfg.session.sync_grace_seconds <= 86400,
         "session.sync_grace_seconds must be between 0 and 86400"
     );
@@ -767,6 +775,10 @@ std::string ConfigManager::to_toml(const Config& cfg) {
     session_table.insert(
         "idle_auto_stop_minutes",
         static_cast<int64_t>(cfg.session.idle_auto_stop_minutes)
+    );
+    session_table.insert(
+        "watcher_timeout_seconds",
+        static_cast<int64_t>(cfg.session.watcher_timeout_seconds)
     );
     session_table.insert(
         "sync_grace_seconds",
