@@ -5,6 +5,7 @@
 #include "cfrc/infra/config.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 
 namespace cfrc {
@@ -18,6 +19,9 @@ struct DataStatus {
     std::size_t submissions = 0;
     std::size_t feedback = 0;
     std::size_t recommendation_history = 0;
+    std::size_t sessions = 0;
+    std::size_t session_snapshots = 0;
+    std::int64_t session_storage_bytes = 0;
     bool rating_cache_present = false;
 };
 

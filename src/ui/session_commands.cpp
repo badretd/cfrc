@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "cfrc/ui/commands.hpp"
 
+#include "cfrc/domain/feedback.hpp"
 #include "cfrc/domain/session.hpp"
+#include "cfrc/infra/cache.hpp"
 #include "cfrc/infra/config.hpp"
+#include "cfrc/services/feedback_service.hpp"
 #include "cfrc/services/session_service.hpp"
 #include "cfrc/ui/chart.hpp"
 #include "cfrc/ui/format.hpp"
@@ -17,6 +20,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <map>
@@ -634,6 +639,211 @@ void print_snapshot_content(const SessionSnapshot& snapshot) {
         // std::getline already emitted the final line before the trailing newline.
     }
 }
+
+std::int64_t parse_timestamp_arg(const std::string& raw, const std::string& name) {
+    try {
+        std::size_t consumed = 0;
+        const auto value = std::stoll(raw, &consumed);
+        if (consumed != raw.size()) {
+            throw std::invalid_argument("trailing");
+        }
+        return value;
+    } catch (...) {
+        throw ConfigError("Invalid " + name + " timestamp '" + raw + "'");
+    }
+}
+
+std::vector<int> parse_segment_id_list(const std::string& raw) {
+    std::vector<int> result;
+    std::size_t start = 0;
+    while (start <= raw.size()) {
+        const auto comma = raw.find(',', start);
+        const auto end = comma == std::string::npos ? raw.size() : comma;
+        std::string item = raw.substr(start, end - start);
+        const auto first = item.find_first_not_of(" \t\r\n");
+        if (first != std::string::npos) {
+            item = item.substr(first);
+            try {
+                const int id = std::stoi(item);
+                if (id <= 0) {
+                    throw std::invalid_argument("non-positive");
+                }
+                result.push_back(id);
+            } catch (...) {
+                throw ConfigError("Invalid segment ID in '" + raw + "'");
+            }
+        }
+        if (comma == std::string::npos) {
+            break;
+        }
+        start = comma + 1;
+    }
+    if (result.empty()) {
+        throw ConfigError("At least one segment ID is required");
+    }
+    return result;
+}
+
+std::vector<std::string> split_comma_list(const std::string& raw) {
+    std::vector<std::string> result;
+    std::size_t start = 0;
+    while (start <= raw.size()) {
+        const auto comma = raw.find(',', start);
+        const auto end = comma == std::string::npos ? raw.size() : comma;
+        std::string item = raw.substr(start, end - start);
+        const auto first = item.find_first_not_of(" \t\r\n");
+        if (first != std::string::npos) {
+            const auto last = item.find_last_not_of(" \t\r\n");
+            result.push_back(item.substr(first, last - first + 1));
+        }
+        if (comma == std::string::npos) {
+            break;
+        }
+        start = comma + 1;
+    }
+    return result;
+}
+
+std::string render_session_markdown(const SessionDetails& details, const Config& cfg) {
+    const auto& session = details.session;
+    const auto& summary = details.summary;
+    std::ostringstream out;
+    out << "# Session " << session.id << "\n\n";
+    out << "- Handle: `" << session.handle << "`\n";
+    out << "- Mode: " << session_mode_to_string(session.mode) << "\n";
+    out << "- Status: " << session_status_to_string(session.status) << "\n";
+    out << "- Retention: " << retention_mode_to_string(session.retention) << "\n";
+    if (!session.label.empty()) {
+        out << "- Label: " << session.label << "\n";
+    }
+    if (!session.note.empty()) {
+        out << "- Note: " << session.note << "\n";
+    }
+    out << "- Started: " << format_session_timestamp(session.started_at) << "\n";
+    if (session.ended_at) {
+        out << "- Ended: " << format_session_timestamp(*session.ended_at) << "\n";
+    }
+    out << "- Duration: " << format_duration(summary.duration_seconds)
+        << " (active " << format_duration(summary.active_seconds)
+        << ", idle " << format_duration(summary.idle_seconds) << ")\n";
+    out << "- Edits: " << summary.edit_count << ", snapshots: " << summary.snapshot_count
+        << ", lines: +" << summary.added_lines << " / -" << summary.removed_lines
+        << ", bytes: " << summary.start_bytes << " -> " << summary.end_bytes << "\n\n";
+
+    if (!details.segments.empty()) {
+        out << "## Segments\n\n";
+        out << "| ID | Problem | Label | Status | Source | Confidence | Confirmed | Edits | Lines |\n";
+        out << "| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n";
+        for (const auto& segment : details.segments) {
+            std::size_t segment_snapshots = 0;
+            for (const auto& snapshot : details.snapshots) {
+                if (snapshot.segment_id && *snapshot.segment_id == segment.id) {
+                    ++segment_snapshots;
+                }
+            }
+            const auto seg_summary = compute_segment_summary(
+                segment, details.events, details.files, segment_snapshots,
+                cfg.session.idle_threshold_seconds
+            );
+            out << "| " << segment.id << " | " << segment_problem_label(segment)
+                << " | " << (segment.problem_name.empty() ? "-" : segment.problem_name)
+                << " | " << segment.status << " | " << segment.source
+                << " | " << segment.confidence << " | " << (segment.confirmed ? "yes" : "no")
+                << " | " << seg_summary.edit_count << " | +" << seg_summary.added_lines
+                << "/-" << seg_summary.removed_lines << " |\n";
+        }
+        out << "\n";
+    }
+
+    out << "## Timeline\n\n```\n";
+    SessionChartOptions chart_options;
+    chart_options.width = 80;
+    chart_options.height = 4;
+    chart_options.ascii = true;
+    chart_options.color = false;
+    for (const auto& line : render_session_timeline(details.timeline, chart_options)) {
+        out << line << '\n';
+    }
+    out << "```\n\n";
+
+    if (!details.submissions.empty()) {
+        out << "## Submissions\n\n| Time | Verdict | Offset |\n| --- | --- | --- |\n";
+        for (const auto& submission : details.submissions) {
+            out << "| " << format_session_timestamp(submission.creation_time_seconds)
+                << " | " << submission.verdict
+                << " | +" << format_clock(
+                       std::max<std::int64_t>(
+                           0,
+                           submission.creation_time_seconds - session.started_at))
+                << " |\n";
+        }
+        out << "\n";
+    }
+
+    if (!details.snapshots.empty()) {
+        out << "## Snapshots\n\n| ID | Time | Trigger | Label | Lines | Bytes | Stored |\n";
+        out << "| --- | --- | --- | --- | --- | --- | --- |\n";
+        for (const auto& snapshot : details.snapshots) {
+            out << "| " << snapshot.id << " | " << format_session_timestamp(snapshot.ts)
+                << " | " << snapshot_trigger_to_string(snapshot.trigger)
+                << " | " << snapshot.label << " | " << snapshot.lines
+                << " | " << snapshot.size_bytes
+                << " | " << ((snapshot.has_content || snapshot.content.has_value()) ? "yes" : "pruned")
+                << " |\n";
+        }
+        out << "\n";
+    }
+
+    if (!details.files.empty()) {
+        out << "## Files\n\n";
+        for (const auto& file : details.files) {
+            out << "- `" << file.path << "` (" << file.language << ", "
+                << file.end_lines << " lines, " << file.end_bytes << " bytes)\n";
+        }
+    }
+    return out.str();
+}
+
+void print_segments_table(const SessionDetails& details, const Config& cfg) {
+    std::cout << ui::pad_left("ID", 4) << "  "
+              << ui::pad_right("Problem", 12) << "  "
+              << ui::pad_right("Status", 10) << "  "
+              << ui::pad_right("Source", 10) << "  "
+              << ui::pad_right("Conf", 6) << "  "
+              << ui::pad_right("Conf?", 5) << "  "
+              << ui::pad_left("Edits", 5) << "  "
+              << ui::pad_left("Active", 8) << "  "
+              << "Label/Name\n";
+    for (const auto& segment : details.segments) {
+        std::size_t segment_snapshots = 0;
+        for (const auto& snapshot : details.snapshots) {
+            if (snapshot.segment_id && *snapshot.segment_id == segment.id) {
+                ++segment_snapshots;
+            }
+        }
+        const auto summary = compute_segment_summary(
+            segment, details.events, details.files, segment_snapshots,
+            cfg.session.idle_threshold_seconds
+        );
+        std::string extra = segment.label;
+        if (!segment.problem_name.empty()) {
+            if (!extra.empty()) {
+                extra += " / ";
+            }
+            extra += segment.problem_name;
+        }
+        std::cout << ui::pad_left(std::to_string(segment.id), 4) << "  "
+                  << ui::pad_right(ui::truncate_text(segment_problem_label(segment), 12), 12) << "  "
+                  << ui::pad_right(ui::truncate_text(segment.status, 10), 10) << "  "
+                  << ui::pad_right(ui::truncate_text(segment.source, 10), 10) << "  "
+                  << ui::pad_right(ui::truncate_text(segment.confidence, 6), 6) << "  "
+                  << ui::pad_right(segment.confirmed ? "yes" : "no", 5) << "  "
+                  << ui::pad_left(std::to_string(summary.edit_count), 5) << "  "
+                  << ui::pad_left(format_duration(summary.active_seconds), 8) << "  "
+                  << extra << '\n';
+    }
+}
+
 
 } // namespace
 
@@ -1516,6 +1726,714 @@ void setup_session_command(CLI::App& app, const GlobalOptions& global_opts) {
             print_snapshot_content(*target);
         }
     });
+
+    struct FreestyleOptions {
+        std::string handle;
+        std::string dir;
+        std::string file;
+        std::string ext;
+        std::string label;
+        bool recursive = false;
+        bool dry_run = false;
+        bool foreground = false;
+    };
+    auto freestyle_opts = std::make_shared<FreestyleOptions>();
+    auto* freestyle = session->add_subcommand(
+        "freestyle",
+        "Watch a file/directory freestyle and detect/split problems later"
+    );
+    freestyle->fallthrough();
+    freestyle->add_option("-u,--handle", freestyle_opts->handle, "Codeforces handle (defaults to config)");
+    freestyle->add_option("--dir", freestyle_opts->dir, "Directory to watch (default: current directory)")
+        ->type_name("DIR");
+    freestyle->add_option("--file", freestyle_opts->file, "Single file to watch")->type_name("FILE");
+    freestyle->add_option("--ext", freestyle_opts->ext, "Comma-separated extensions to include");
+    freestyle->add_option("--label", freestyle_opts->label, "Optional session label");
+    freestyle->add_flag("--recursive", freestyle_opts->recursive, "Scan subdirectories recursively");
+    freestyle->add_flag("--dry-run", freestyle_opts->dry_run, "List files that would be tracked and exit");
+    freestyle->add_flag("--foreground", freestyle_opts->foreground, "Run the watcher in the foreground");
+    freestyle->callback([freestyle_opts, &global_opts]() {
+        const auto& cfg = global_opts.get_config();
+        const std::string handle = resolve_handle(global_opts, freestyle_opts->handle);
+        if (handle.empty()) {
+            throw ConfigError("No Codeforces handle configured. Pass --handle or run `cfrc init`.");
+        }
+        if (!freestyle_opts->dir.empty() && !freestyle_opts->file.empty()) {
+            throw ConfigError("Pass either --dir or --file for freestyle mode, not both");
+        }
+        FreestyleStartOptions options;
+        options.single_file = !freestyle_opts->file.empty();
+        options.path = options.single_file
+            ? std::filesystem::path(freestyle_opts->file)
+            : std::filesystem::path(freestyle_opts->dir.empty() ? "." : freestyle_opts->dir);
+        options.recursive = freestyle_opts->recursive;
+        options.label = freestyle_opts->label;
+        options.extensions = split_comma_list(freestyle_opts->ext);
+        options.dry_run = freestyle_opts->dry_run;
+
+        if (freestyle_opts->dry_run) {
+            const auto files = discover_freestyle_files(cfg, options);
+            if (global_opts.json) {
+                nlohmann::json output;
+                output["count"] = files.size();
+                output["files"] = nlohmann::json::array();
+                for (const auto& file : files) {
+                    output["files"].push_back(file.string());
+                }
+                std::cout << output.dump(2) << '\n';
+            } else if (files.empty()) {
+                std::cout << "No matching files found.\n";
+            } else {
+                for (const auto& file : files) {
+                    std::cout << file.string() << '\n';
+                }
+            }
+            return;
+        }
+
+        const Session session = start_freestyle_session(cfg, handle, options);
+        if (freestyle_opts->foreground) {
+            if (!global_opts.json) {
+                std::cout << "Started freestyle session " << session.id
+                          << " watching " << session.watch_root << '\n'
+                          << "Watcher running in foreground; press Ctrl+C or run "
+                          << "`cfrc session stop --handle " << handle << "` to stop.\n";
+            }
+            watch_session(cfg, session.id);
+            const auto details = describe_session(cfg, session.id);
+            if (global_opts.json) {
+                if (details) {
+                    std::cout << session_details_to_json(*details, cfg).dump(2) << '\n';
+                }
+            } else if (details) {
+                std::cout << '\n';
+                print_session_details(*details);
+            }
+            return;
+        }
+        bool launched_background = true;
+        std::int64_t pid = 0;
+        try {
+            pid = spawn_background_watcher(session.id, global_opts.config_path);
+        } catch (const std::exception& err) {
+            launched_background = false;
+            spdlog::warn(
+                "Could not start background watcher ({}); falling back to foreground",
+                err.what()
+            );
+        }
+        if (launched_background) {
+            if (global_opts.json) {
+                const auto details = describe_session(cfg, session.id);
+                if (details) {
+                    std::cout << session_details_to_json(*details, cfg).dump(2) << '\n';
+                }
+            } else {
+                std::cout << "Started freestyle session " << session.id << "  ·  watching "
+                          << session.watch_root << "  ·  background\n"
+                          << "Watching in background (pid " << pid
+                          << "). Problems will be detected/split on stop; use "
+                          << "`cfrc session split " << session.id << "` or "
+                          << "`cfrc session segments " << session.id << "` to review.\n";
+            }
+            return;
+        }
+        if (!global_opts.json) {
+            std::cout << "Started freestyle session " << session.id << "  ·  watching "
+                      << session.watch_root << '\n'
+                      << "Watcher running in foreground; press Ctrl+C or run "
+                      << "`cfrc session stop --handle " << handle << "` to stop.\n";
+        }
+        watch_session(cfg, session.id);
+        const auto details = describe_session(cfg, session.id);
+        if (global_opts.json) {
+            if (details) {
+                std::cout << session_details_to_json(*details, cfg).dump(2) << '\n';
+            }
+        } else if (details) {
+            std::cout << '\n';
+            print_session_details(*details);
+        }
+    });
+
+    struct SplitOptions {
+        std::string id;
+        bool auto_mode = false;
+        bool interactive = false;
+    };
+    auto split_opts = std::make_shared<SplitOptions>();
+    auto* split = session->add_subcommand(
+        "split",
+        "Run freestyle detection and propose/confirm problem segments"
+    );
+    split->fallthrough();
+    split->add_option("session-id", split_opts->id, "Session ID")->required();
+    split->add_flag("--auto", split_opts->auto_mode, "Apply automatic detection (default)");
+    split->add_flag("--interactive", split_opts->interactive, "Confirm detected segments interactively");
+    split->callback([split_opts, &global_opts]() {
+        const auto& cfg = global_opts.get_config();
+        if (split_opts->interactive && !stdin_is_tty()) {
+            throw ConfigError("--interactive requires an interactive terminal");
+        }
+        auto result = split_freestyle_session(cfg, split_opts->id);
+        if (split_opts->interactive) {
+            for (const auto& segment : result.details.segments) {
+                if (segment.confirmed) {
+                    continue;
+                }
+                const std::string label = segment_problem_label(segment);
+                if (confirm_prompt(
+                        "Confirm segment #" + std::to_string(segment.id) + " (" + label +
+                        ", " + segment.source + "/" + segment.confidence + ")?")) {
+                    confirm_session_segment(cfg, split_opts->id, segment.id);
+                }
+            }
+            if (const auto refreshed = describe_session(cfg, split_opts->id)) {
+                result.details = *refreshed;
+                result.proposed_segments = 0;
+                for (const auto& segment : result.details.segments) {
+                    if (!segment.confirmed) {
+                        ++result.proposed_segments;
+                    }
+                }
+            }
+        }
+        if (global_opts.json) {
+            std::cout << session_details_to_json(result.details, cfg).dump(2) << '\n';
+        } else {
+            std::cout << "Session " << split_opts->id << "  ·  "
+                      << result.details.segments.size() << " segment(s), "
+                      << result.proposed_segments << " unconfirmed proposal(s)\n";
+            print_segments_table(result.details, cfg);
+            if (result.proposed_segments > 0) {
+                std::cout << "Review with `cfrc session assign`, `cfrc session merge`, "
+                          << "`cfrc session unassign`, or `cfrc session split --interactive`.\n";
+            }
+        }
+    });
+
+    struct SegmentsOptions {
+        std::string id;
+    };
+    auto segments_opts = std::make_shared<SegmentsOptions>();
+    auto* segments_cmd = session->add_subcommand("segments", "List segments for a session");
+    segments_cmd->fallthrough();
+    segments_cmd->add_option("session-id", segments_opts->id, "Session ID")->required();
+    segments_cmd->callback([segments_opts, &global_opts]() {
+        const auto& cfg = global_opts.get_config();
+        const auto details = describe_session(cfg, segments_opts->id);
+        if (!details) {
+            throw SessionError("Session not found: " + segments_opts->id);
+        }
+        if (global_opts.json) {
+            const auto json = session_details_to_json(*details, cfg);
+            std::cout << json["segments"].dump(2) << '\n';
+        } else if (details->segments.empty()) {
+            std::cout << "No segments for session " << segments_opts->id << ".\n";
+        } else {
+            print_segments_table(*details, cfg);
+        }
+    });
+
+    struct AssignOptions {
+        std::string id;
+        std::string file;
+        std::string problem;
+        std::string label;
+        std::string from;
+        std::string to;
+    };
+    auto assign_opts = std::make_shared<AssignOptions>();
+    auto* assign = session->add_subcommand(
+        "assign",
+        "Assign a tracked file or time range to a problem segment"
+    );
+    assign->fallthrough();
+    assign->add_option("session-id", assign_opts->id, "Session ID")->required();
+    assign->add_option("-f,--file", assign_opts->file, "Tracked file path")->required()->type_name("FILE");
+    assign->add_option("--problem", assign_opts->problem, "Problem identifier like 1873E or 1873/E");
+    assign->add_option("--label", assign_opts->label, "Freeform segment label if no problem is given");
+    assign->add_option("--from", assign_opts->from, "Optional start timestamp (Unix seconds)");
+    assign->add_option("--to", assign_opts->to, "Optional end timestamp (Unix seconds)");
+    assign->callback([assign_opts, &global_opts]() {
+        const auto& cfg = global_opts.get_config();
+        std::optional<int> contest_id;
+        std::string problem_index;
+        if (!assign_opts->problem.empty()) {
+            const auto problem = parse_problem_reference(assign_opts->problem);
+            if (!problem) {
+                throw ConfigError(
+                    "Invalid problem identifier '" + assign_opts->problem +
+                    "'. Expected format like 1873E or 1873/E"
+                );
+            }
+            contest_id = problem->contest_id;
+            problem_index = problem->index;
+        } else if (assign_opts->label.empty()) {
+            throw ConfigError("Pass --problem or --label for the assignment target");
+        }
+        std::optional<std::int64_t> from_ts;
+        std::optional<std::int64_t> to_ts;
+        if (!assign_opts->from.empty()) {
+            from_ts = parse_timestamp_arg(assign_opts->from, "from");
+        }
+        if (!assign_opts->to.empty()) {
+            to_ts = parse_timestamp_arg(assign_opts->to, "to");
+        }
+        if (from_ts && to_ts && *from_ts > *to_ts) {
+            throw ConfigError("--from must be <= --to");
+        }
+        const auto segment = assign_session_file(
+            cfg,
+            assign_opts->id,
+            assign_opts->file,
+            contest_id,
+            problem_index,
+            assign_opts->label,
+            from_ts,
+            to_ts
+        );
+        if (global_opts.json) {
+            std::cout << nlohmann::json{
+                {"session_id", assign_opts->id},
+                {"segment_id", segment.id},
+                {"problem", segment_problem_label(segment)},
+                {"confirmed", segment.confirmed},
+            }.dump(2) << '\n';
+        } else {
+            std::cout << "Assigned " << assign_opts->file << " to segment #" << segment.id
+                      << " (" << segment_problem_label(segment) << ") in session "
+                      << assign_opts->id << ".\n";
+        }
+    });
+
+    struct UnassignOptions {
+        std::string id;
+        std::string file;
+        int segment = 0;
+    };
+    auto unassign_opts = std::make_shared<UnassignOptions>();
+    auto* unassign = session->add_subcommand(
+        "unassign",
+        "Clear a file/segment assignment and return activity to the unassigned bucket"
+    );
+    unassign->fallthrough();
+    unassign->add_option("session-id", unassign_opts->id, "Session ID")->required();
+    unassign->add_option("-f,--file", unassign_opts->file, "Tracked file path");
+    unassign->add_option("--segment", unassign_opts->segment, "Segment ID")
+        ->check(CLI::NonNegativeNumber);
+    unassign->callback([unassign_opts, &global_opts]() {
+        const auto& cfg = global_opts.get_config();
+        if (unassign_opts->file.empty() && unassign_opts->segment <= 0) {
+            throw ConfigError("Pass --file or --segment to unassign");
+        }
+        std::optional<std::filesystem::path> file_path;
+        if (!unassign_opts->file.empty()) {
+            file_path = unassign_opts->file;
+        }
+        std::optional<int> segment_id;
+        if (unassign_opts->segment > 0) {
+            segment_id = unassign_opts->segment;
+        }
+        unassign_session_file(cfg, unassign_opts->id, file_path, segment_id);
+        if (global_opts.json) {
+            std::cout << nlohmann::json{
+                {"session_id", unassign_opts->id},
+                {"unassigned", true},
+            }.dump(2) << '\n';
+        } else {
+            std::cout << "Unassigned activity in session " << unassign_opts->id << ".\n";
+        }
+    });
+
+    struct MergeOptions {
+        std::string id;
+        std::string segments;
+    };
+    auto merge_opts = std::make_shared<MergeOptions>();
+    auto* merge = session->add_subcommand("merge", "Merge multiple segments into the first one");
+    merge->fallthrough();
+    merge->add_option("session-id", merge_opts->id, "Session ID")->required();
+    merge->add_option("--segments", merge_opts->segments, "Comma-separated segment IDs")->required();
+    merge->callback([merge_opts, &global_opts]() {
+        const auto& cfg = global_opts.get_config();
+        const auto ids = parse_segment_id_list(merge_opts->segments);
+        const auto segment = merge_session_segments(cfg, merge_opts->id, ids);
+        if (global_opts.json) {
+            std::cout << nlohmann::json{
+                {"session_id", merge_opts->id},
+                {"segment_id", segment.id},
+                {"problem", segment_problem_label(segment)},
+            }.dump(2) << '\n';
+        } else {
+            std::cout << "Merged segments into #" << segment.id << " ("
+                      << segment_problem_label(segment) << ") in session "
+                      << merge_opts->id << ".\n";
+        }
+    });
+
+    struct NoteOptions {
+        std::string id;
+        std::string text;
+    };
+    auto note_opts = std::make_shared<NoteOptions>();
+    auto* note = session->add_subcommand("note", "Set a free-form note on a session");
+    note->fallthrough();
+    note->add_option("session-id", note_opts->id, "Session ID")->required();
+    note->add_option("text", note_opts->text, "Note text")->required();
+    note->callback([note_opts, &global_opts]() {
+        set_session_note(note_opts->id, note_opts->text);
+        if (global_opts.json) {
+            std::cout << nlohmann::json{
+                {"session_id", note_opts->id},
+                {"note", note_opts->text},
+            }.dump(2) << '\n';
+        } else {
+            std::cout << "Saved note for session " << note_opts->id << ".\n";
+        }
+    });
+
+    struct FeedbackOptions {
+        std::string id;
+        std::string kind;
+        int segment = 0;
+    };
+    auto feedback_opts = std::make_shared<FeedbackOptions>();
+    auto* feedback = session->add_subcommand(
+        "feedback",
+        "Mark a session problem with recommendation feedback (skip/too_easy/too_hard/interested)"
+    );
+    feedback->fallthrough();
+    feedback->add_option("session-id", feedback_opts->id, "Session ID")->required();
+    feedback->add_option("kind", feedback_opts->kind,
+        "Feedback: skip, too_easy, too_hard, interested")->required();
+    feedback->add_option("--segment", feedback_opts->segment, "Optional segment ID")
+        ->check(CLI::NonNegativeNumber);
+    feedback->callback([feedback_opts, &global_opts]() {
+        const auto& cfg = global_opts.get_config();
+        const auto details = describe_session(cfg, feedback_opts->id);
+        if (!details) {
+            throw SessionError("Session not found: " + feedback_opts->id);
+        }
+        const auto kind = parse_feedback_kind(feedback_opts->kind);
+        if (!kind) {
+            throw ConfigError(
+                "Invalid feedback kind '" + feedback_opts->kind +
+                "'. Use skip, too_easy, too_hard, or interested"
+            );
+        }
+        const SessionSegment* selected = nullptr;
+        for (const auto& segment : details->segments) {
+            if (feedback_opts->segment > 0 && segment.id != feedback_opts->segment) {
+                continue;
+            }
+            if (!segment.contest_id || segment.problem_index.empty()) {
+                continue;
+            }
+            if (feedback_opts->segment > 0) {
+                selected = &segment;
+                break;
+            }
+            if (selected == nullptr) {
+                selected = &segment;
+            }
+        }
+        if (selected == nullptr) {
+            throw SessionError("No problem segment found to attach feedback to");
+        }
+        submit_feedback(
+            details->session.handle,
+            *selected->contest_id,
+            selected->problem_index,
+            *kind
+        );
+        if (global_opts.json) {
+            std::cout << nlohmann::json{
+                {"session_id", feedback_opts->id},
+                {"problem", segment_problem_label(*selected)},
+                {"feedback", feedback_to_string(*kind)},
+            }.dump(2) << '\n';
+        } else {
+            std::cout << "Recorded " << feedback_to_string(*kind) << " feedback for "
+                      << segment_problem_label(*selected) << ".\n";
+        }
+    });
+
+    struct ExportOptions {
+        std::string id;
+        std::string format = "md";
+        std::string output;
+    };
+    auto export_opts = std::make_shared<ExportOptions>();
+    auto* export_cmd = session->add_subcommand("export", "Export a session report as Markdown or JSON");
+    export_cmd->fallthrough();
+    export_cmd->add_option("session-id", export_opts->id, "Session ID")->required();
+    export_cmd->add_option("--format", export_opts->format, "Export format: md or json")
+        ->default_val("md");
+    export_cmd->add_option("-o,--output", export_opts->output, "Write output to file")
+        ->type_name("FILE");
+    export_cmd->callback([export_opts, &global_opts]() {
+        const auto& cfg = global_opts.get_config();
+        const auto details = describe_session(cfg, export_opts->id);
+        if (!details) {
+            throw SessionError("Session not found: " + export_opts->id);
+        }
+        const std::string format = normalize_tag(export_opts->format);
+        std::string content;
+        if (format == "md" || format == "markdown") {
+            content = render_session_markdown(*details, cfg);
+        } else if (format == "json") {
+            content = session_details_to_json(*details, cfg).dump(2) + "\n";
+        } else {
+            throw ConfigError("Invalid export format '" + export_opts->format + "'. Use md or json");
+        }
+        if (!export_opts->output.empty()) {
+            std::ofstream out(export_opts->output, std::ios::binary | std::ios::trunc);
+            if (!out) {
+                throw ConfigError("Cannot open export output file: " + export_opts->output);
+            }
+            out << content;
+            if (!out) {
+                throw ConfigError("Failed to write export output file: " + export_opts->output);
+            }
+            if (global_opts.json) {
+                std::cout << nlohmann::json{
+                    {"session_id", export_opts->id},
+                    {"format", format},
+                    {"output", export_opts->output},
+                }.dump(2) << '\n';
+            } else {
+                std::cout << "Exported session " << export_opts->id << " to "
+                          << export_opts->output << " (" << format << ").\n";
+            }
+        } else {
+            std::cout << content;
+        }
+    });
+
+    struct CompareOptions {
+        std::string left;
+        std::string right;
+    };
+    auto compare_opts = std::make_shared<CompareOptions>();
+    auto* compare = session->add_subcommand("compare", "Compare two sessions");
+    compare->fallthrough();
+    compare->add_option("left-session-id", compare_opts->left, "First session ID")->required();
+    compare->add_option("right-session-id", compare_opts->right, "Second session ID")->required();
+    compare->callback([compare_opts, &global_opts]() {
+        const auto& cfg = global_opts.get_config();
+        const auto left = describe_session(cfg, compare_opts->left);
+        const auto right = describe_session(cfg, compare_opts->right);
+        if (!left) {
+            throw SessionError("Session not found: " + compare_opts->left);
+        }
+        if (!right) {
+            throw SessionError("Session not found: " + compare_opts->right);
+        }
+        auto metrics_json = [](const SessionDetails& details) {
+            nlohmann::json item;
+            item["id"] = details.session.id;
+            item["status"] = session_status_to_string(details.session.status);
+            item["problems"] = nlohmann::json::array();
+            for (const auto& segment : details.segments) {
+                item["problems"].push_back(segment_problem_label(segment));
+            }
+            item["summary"] = summary_to_json(details.summary);
+            item["submission_stats"] = {
+                {"submission_count", details.submission_stats.submission_count},
+                {"ok_count", details.submission_stats.ok_count},
+                {"solved", details.submission_stats.solved},
+                {"first_ok_offset_seconds", details.submission_stats.first_ok_offset_seconds
+                    ? nlohmann::json(*details.submission_stats.first_ok_offset_seconds)
+                    : nlohmann::json(nullptr)},
+            };
+            return item;
+        };
+        if (global_opts.json) {
+            std::cout << nlohmann::json{
+                {"left", metrics_json(*left)},
+                {"right", metrics_json(*right)},
+            }.dump(2) << '\n';
+            return;
+        }
+        auto print_metric = [](const std::string& name, const std::string& l, const std::string& r) {
+            std::cout << ui::pad_right(name, 16) << "\t"
+                      << ui::pad_right(ui::truncate_text(l, 30), 30) << "\t"
+                      << ui::pad_right(ui::truncate_text(r, 30), 30) << '\n';
+        };
+        std::cout << ui::pad_right("Metric", 16) << "\t"
+                  << ui::pad_right(ui::truncate_text(left->session.id, 30), 30) << "\t"
+                  << ui::pad_right(ui::truncate_text(right->session.id, 30), 30) << '\n';
+        print_metric("Status",
+            session_status_to_string(left->session.status),
+            session_status_to_string(right->session.status));
+        print_metric("Duration",
+            format_duration(left->summary.duration_seconds),
+            format_duration(right->summary.duration_seconds));
+        print_metric("Active",
+            format_duration(left->summary.active_seconds),
+            format_duration(right->summary.active_seconds));
+        print_metric("Edits",
+            std::to_string(left->summary.edit_count),
+            std::to_string(right->summary.edit_count));
+        print_metric("Lines",
+            "+" + std::to_string(left->summary.added_lines) + "/-" +
+                std::to_string(left->summary.removed_lines),
+            "+" + std::to_string(right->summary.added_lines) + "/-" +
+                std::to_string(right->summary.removed_lines));
+        print_metric("Snapshots",
+            std::to_string(left->summary.snapshot_count),
+            std::to_string(right->summary.snapshot_count));
+        print_metric("Submissions",
+            std::to_string(left->submission_stats.submission_count),
+            std::to_string(right->submission_stats.submission_count));
+        print_metric("Verdict",
+            left->submission_stats.solved ? "solved" : "unsolved",
+            right->submission_stats.solved ? "solved" : "unsolved");
+        print_metric("First AC",
+            left->submission_stats.first_ok_offset_seconds
+                ? format_clock(*left->submission_stats.first_ok_offset_seconds)
+                : "-",
+            right->submission_stats.first_ok_offset_seconds
+                ? format_clock(*right->submission_stats.first_ok_offset_seconds)
+                : "-");
+    });
+
+    struct StorageOptions {
+        std::string handle;
+    };
+    auto storage_opts = std::make_shared<StorageOptions>();
+    auto* storage_cmd = session->add_subcommand("storage", "Show session and snapshot storage usage");
+    storage_cmd->fallthrough();
+    storage_cmd->add_option("-u,--handle", storage_opts->handle, "Codeforces handle (defaults to config)");
+    storage_cmd->callback([storage_opts, &global_opts]() {
+        const auto& cfg = global_opts.get_config();
+        const std::string handle = resolve_handle(global_opts, storage_opts->handle);
+        if (handle.empty()) {
+            throw ConfigError("No Codeforces handle configured. Pass --handle or run `cfrc init`.");
+        }
+        const auto sessions = list_sessions(cfg, handle, 100000);
+        std::size_t snapshot_count = 0;
+        std::size_t stored_count = 0;
+        std::int64_t stored_bytes = 0;
+        std::size_t active_count = 0;
+        for (const auto& session : sessions) {
+            if (session.status == SessionStatus::Active ||
+                session.status == SessionStatus::Stopping) {
+                ++active_count;
+            }
+            for (const auto& snapshot : session_snapshots(session.id, false)) {
+                ++snapshot_count;
+                if (snapshot.has_content) {
+                    ++stored_count;
+                    stored_bytes += snapshot.size_bytes;
+                }
+            }
+        }
+        if (global_opts.json) {
+            std::cout << nlohmann::json{
+                {"handle", handle},
+                {"sessions", sessions.size()},
+                {"active_sessions", active_count},
+                {"snapshots", snapshot_count},
+                {"stored_snapshots", stored_count},
+                {"stored_bytes", stored_bytes},
+            }.dump(2) << '\n';
+        } else {
+            std::cout << "Handle: " << handle << '\n'
+                      << "Sessions: " << sessions.size()
+                      << "  (active: " << active_count << ")\n"
+                      << "Snapshots: " << snapshot_count
+                      << "  (stored: " << stored_count << ", pruned: "
+                      << (snapshot_count - stored_count) << ")\n"
+                      << "Stored snapshot bytes: " << stored_bytes << '\n';
+        }
+    });
+
+    struct PruneOptions {
+        std::string handle;
+        int older_than_days = 0;
+        std::string mode;
+        bool force = false;
+    };
+    auto prune_opts = std::make_shared<PruneOptions>();
+    auto* prune = session->add_subcommand(
+        "prune",
+        "Apply a retention mode to sessions older than N days"
+    );
+    prune->fallthrough();
+    prune->add_option("-u,--handle", prune_opts->handle, "Codeforces handle (defaults to config)");
+    prune->add_option("--older-than", prune_opts->older_than_days, "Age threshold in days")
+        ->required()->check(CLI::PositiveNumber);
+    prune->add_option("--mode", prune_opts->mode, "Mode: submissions, activity, or delete")
+        ->required();
+    prune->add_flag("--force", prune_opts->force, "Do not prompt before pruning");
+    prune->callback([prune_opts, &global_opts]() {
+        const auto& cfg = global_opts.get_config();
+        const std::string handle = resolve_handle(global_opts, prune_opts->handle);
+        if (handle.empty()) {
+            throw ConfigError("No Codeforces handle configured. Pass --handle or run `cfrc init`.");
+        }
+        const auto mode = parse_retention_mode(prune_opts->mode);
+        if (!mode || *mode == RetentionMode::All) {
+            throw ConfigError(
+                "Invalid prune mode '" + prune_opts->mode +
+                "'. Use submissions, activity, or delete"
+            );
+        }
+        const std::int64_t cutoff = unix_now() -
+            static_cast<std::int64_t>(prune_opts->older_than_days) * 24 * 60 * 60;
+        const auto sessions = list_sessions(cfg, handle, 100000);
+        std::vector<Session> selected;
+        for (const auto& session : sessions) {
+            if (session.status != SessionStatus::Completed &&
+                session.status != SessionStatus::Interrupted) {
+                continue;
+            }
+            const std::int64_t age_ts = session.ended_at.value_or(session.started_at);
+            if (age_ts < cutoff) {
+                selected.push_back(session);
+            }
+        }
+        if (selected.empty()) {
+            if (global_opts.json) {
+                std::cout << nlohmann::json{
+                    {"handle", handle},
+                    {"pruned", 0},
+                    {"mode", retention_mode_to_string(*mode)},
+                }.dump(2) << '\n';
+            } else {
+                std::cout << "No sessions older than " << prune_opts->older_than_days
+                          << " day(s) to prune.\n";
+            }
+            return;
+        }
+        if (!prune_opts->force) {
+            if (!stdin_is_tty()) {
+                throw SessionError("Refusing to prune without --force in non-interactive mode");
+            }
+            if (!confirm_prompt(
+                    "Apply retention mode '" + retention_mode_to_string(*mode) + "' to " +
+                    std::to_string(selected.size()) + " old session(s)?")) {
+                std::cout << "Cancelled.\n";
+                return;
+            }
+        }
+        for (const auto& session : selected) {
+            apply_session_retention(cfg, session.id, *mode);
+        }
+        if (global_opts.json) {
+            std::cout << nlohmann::json{
+                {"handle", handle},
+                {"pruned", selected.size()},
+                {"mode", retention_mode_to_string(*mode)},
+            }.dump(2) << '\n';
+        } else {
+            std::cout << "Pruned " << selected.size() << " session(s) with mode '"
+                      << retention_mode_to_string(*mode) << "'.\n";
+        }
+    });
+
 }
 
 } // namespace cfrc

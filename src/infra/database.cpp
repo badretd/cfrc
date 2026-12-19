@@ -279,7 +279,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     watcher_pid    INTEGER,
     heartbeat_at   INTEGER,
     active_seconds INTEGER DEFAULT 0,
-    idle_seconds   INTEGER DEFAULT 0
+    idle_seconds   INTEGER DEFAULT 0,
+    watch_root     TEXT,
+    watch_recursive INTEGER NOT NULL DEFAULT 0,
+    watch_extensions TEXT
 );
 
 CREATE TABLE IF NOT EXISTS session_segments (
@@ -448,6 +451,18 @@ CacheDatabase::CacheDatabase(const std::filesystem::path& path) {
                 impl_->db,
                 "ALTER TABLE problems ADD COLUMN solved_count INTEGER NOT NULL DEFAULT 0;"
             );
+        }
+        if (!table_has_column(impl_->db, "sessions", "watch_root")) {
+            exec_sql(impl_->db, "ALTER TABLE sessions ADD COLUMN watch_root TEXT;");
+        }
+        if (!table_has_column(impl_->db, "sessions", "watch_recursive")) {
+            exec_sql(
+                impl_->db,
+                "ALTER TABLE sessions ADD COLUMN watch_recursive INTEGER NOT NULL DEFAULT 0;"
+            );
+        }
+        if (!table_has_column(impl_->db, "sessions", "watch_extensions")) {
+            exec_sql(impl_->db, "ALTER TABLE sessions ADD COLUMN watch_extensions TEXT;");
         }
     } catch (...) {
         sqlite3_close(impl_->db);
@@ -871,12 +886,24 @@ Session read_session_row(Statement& stmt) {
     session.heartbeat_at = stmt.column_int64(10);
     session.active_seconds = stmt.column_int64(11);
     session.idle_seconds = stmt.column_int64(12);
+    session.watch_root = stmt.column_text(13);
+    session.watch_recursive = stmt.column_int(14) != 0;
+    const std::string extensions_json = stmt.column_text(15);
+    if (!extensions_json.empty()) {
+        try {
+            session.watch_extensions =
+                nlohmann::json::parse(extensions_json).get<std::vector<std::string>>();
+        } catch (...) {
+            session.watch_extensions.clear();
+        }
+    }
     return session;
 }
 
 const char* kSessionSelect =
     "SELECT id, handle, mode, label, started_at, ended_at, status, retention, note, "
-    "watcher_pid, heartbeat_at, active_seconds, idle_seconds FROM sessions ";
+    "watcher_pid, heartbeat_at, active_seconds, idle_seconds, watch_root, watch_recursive, "
+    "watch_extensions FROM sessions ";
 
 } // namespace
 
@@ -884,8 +911,8 @@ void CacheDatabase::insert_session(const Session& session) {
     Statement statement(
         impl_->db,
         "INSERT INTO sessions(id, handle, mode, label, started_at, ended_at, status, retention, "
-        "note, watcher_pid, heartbeat_at, active_seconds, idle_seconds) "
-        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
+        "note, watcher_pid, heartbeat_at, active_seconds, idle_seconds, watch_root, "
+        "watch_recursive, watch_extensions) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
     );
     statement.bind(1, session.id);
     statement.bind(2, session.handle);
@@ -900,6 +927,13 @@ void CacheDatabase::insert_session(const Session& session) {
     statement.bind(11, session.heartbeat_at);
     statement.bind(12, session.active_seconds);
     statement.bind(13, session.idle_seconds);
+    if (session.watch_root.empty()) {
+        statement.bind_null(14);
+    } else {
+        statement.bind(14, session.watch_root);
+    }
+    statement.bind(15, session.watch_recursive ? 1 : 0);
+    statement.bind(16, nlohmann::json(session.watch_extensions).dump());
     statement.step();
 }
 
@@ -935,6 +969,13 @@ void CacheDatabase::update_session_retention(const std::string& id, RetentionMod
 void CacheDatabase::update_session_mode(const std::string& id, SessionMode mode) {
     Statement statement(impl_->db, "UPDATE sessions SET mode = ? WHERE id = ?;");
     statement.bind(1, session_mode_to_string(mode));
+    statement.bind(2, id);
+    statement.step();
+}
+
+void CacheDatabase::update_session_note(const std::string& id, const std::string& note) {
+    Statement statement(impl_->db, "UPDATE sessions SET note = ? WHERE id = ?;");
+    statement.bind(1, note);
     statement.bind(2, id);
     statement.step();
 }
@@ -1098,6 +1139,112 @@ void CacheDatabase::update_session_segment(const SessionSegment& segment) {
     statement.bind(11, segment.confirmed ? 1 : 0);
     statement.bind(12, segment.status);
     statement.bind(13, segment.id);
+    statement.step();
+}
+
+void CacheDatabase::delete_session_segment(int segment_id) {
+    Statement statement(impl_->db, "DELETE FROM session_segments WHERE id = ?;");
+    statement.bind(1, segment_id);
+    statement.step();
+}
+
+void CacheDatabase::update_session_segment_references(
+    const std::string& session_id,
+    int from_segment_id,
+    int to_segment_id
+) {
+    Transaction transaction(impl_->db);
+    {
+        Statement statement(
+            impl_->db,
+            "UPDATE session_events SET segment_id = ? WHERE session_id = ? AND segment_id = ?;"
+        );
+        statement.bind(1, to_segment_id);
+        statement.bind(2, session_id);
+        statement.bind(3, from_segment_id);
+        statement.step();
+    }
+    {
+        Statement statement(
+            impl_->db,
+            "UPDATE session_snapshots SET segment_id = ? WHERE session_id = ? AND segment_id = ?;"
+        );
+        statement.bind(1, to_segment_id);
+        statement.bind(2, session_id);
+        statement.bind(3, from_segment_id);
+        statement.step();
+    }
+    {
+        Statement statement(
+            impl_->db,
+            "UPDATE session_submissions SET segment_id = ? WHERE session_id = ? AND segment_id = ?;"
+        );
+        statement.bind(1, to_segment_id);
+        statement.bind(2, session_id);
+        statement.bind(3, from_segment_id);
+        statement.step();
+    }
+    {
+        Statement statement(
+            impl_->db,
+            "UPDATE session_files SET segment_id = ? WHERE session_id = ? AND segment_id = ?;"
+        );
+        statement.bind(1, to_segment_id);
+        statement.bind(2, session_id);
+        statement.bind(3, from_segment_id);
+        statement.step();
+    }
+    transaction.commit();
+}
+
+void CacheDatabase::reassign_session_file_range(
+    const std::string& session_id,
+    int file_id,
+    std::int64_t from_ts,
+    std::int64_t to_ts,
+    int target_segment_id
+) {
+    Transaction transaction(impl_->db);
+    {
+        Statement statement(
+            impl_->db,
+            "UPDATE session_events SET segment_id = ? WHERE session_id = ? AND file_id = ? "
+            "AND ts >= ? AND ts <= ?;"
+        );
+        statement.bind(1, target_segment_id);
+        statement.bind(2, session_id);
+        statement.bind(3, file_id);
+        statement.bind(4, from_ts);
+        statement.bind(5, to_ts);
+        statement.step();
+    }
+    {
+        Statement statement(
+            impl_->db,
+            "UPDATE session_snapshots SET segment_id = ? WHERE session_id = ? AND file_id = ? "
+            "AND ts >= ? AND ts <= ?;"
+        );
+        statement.bind(1, target_segment_id);
+        statement.bind(2, session_id);
+        statement.bind(3, file_id);
+        statement.bind(4, from_ts);
+        statement.bind(5, to_ts);
+        statement.step();
+    }
+    transaction.commit();
+}
+
+void CacheDatabase::update_session_event_segment(int event_id, int segment_id) {
+    Statement statement(impl_->db, "UPDATE session_events SET segment_id = ? WHERE id = ?;");
+    statement.bind(1, segment_id);
+    statement.bind(2, event_id);
+    statement.step();
+}
+
+void CacheDatabase::update_session_snapshot_segment(int snapshot_id, int segment_id) {
+    Statement statement(impl_->db, "UPDATE session_snapshots SET segment_id = ? WHERE id = ?;");
+    statement.bind(1, segment_id);
+    statement.bind(2, snapshot_id);
     statement.step();
 }
 
@@ -1450,6 +1597,33 @@ std::size_t CacheDatabase::count_sessions(const std::string& handle) const {
         return 0;
     }
     return static_cast<std::size_t>(statement.column_int64(0));
+}
+
+std::size_t CacheDatabase::count_session_snapshots_for_handle(const std::string& handle) const {
+    Statement statement(
+        impl_->db,
+        "SELECT COUNT(*) FROM session_snapshots s JOIN sessions ss ON ss.id = s.session_id "
+        "WHERE ss.handle = ?;"
+    );
+    statement.bind(1, handle);
+    if (!statement.step()) {
+        return 0;
+    }
+    return static_cast<std::size_t>(statement.column_int64(0));
+}
+
+std::int64_t CacheDatabase::session_stored_bytes(const std::string& handle) const {
+    Statement statement(
+        impl_->db,
+        "SELECT COALESCE(SUM(s.size_bytes), 0) FROM session_snapshots s "
+        "JOIN sessions ss ON ss.id = s.session_id "
+        "WHERE ss.handle = ? AND s.content IS NOT NULL;"
+    );
+    statement.bind(1, handle);
+    if (!statement.step()) {
+        return 0;
+    }
+    return statement.column_int64(0);
 }
 
 namespace {

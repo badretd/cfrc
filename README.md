@@ -7,7 +7,7 @@
 - Codeforces handle initialization with rating and timezone detection
 - Rating history graph and contest table
 - SQLite cache for problems, tags, submissions, feedback, recommendation history, and sessions
-- Session mode: background/foreground file tracking, multi-problem sessions, submission sync, timeline charts, snapshots and retention modes
+- Session mode: background/foreground tracking, multi-problem and freestyle sessions, auto-detection/splitting, submission sync, timeline charts, snapshots, retention modes, exports and comparisons
 - Personalized problem recommendations:
   - topic skill estimation
   - difficulty learning zone
@@ -108,6 +108,9 @@ cfrc config validate
 
 # Sessions (background watcher by default; use --foreground to block)
 cfrc session start 1873E --file ./main.cpp
+cfrc session freestyle --dir ./solutions --dry-run
+cfrc session freestyle --dir ./solutions --recursive
+cfrc session freestyle --file ./scratch.cpp
 cfrc session start --map 1873E=./e.cpp --map 1874B=./b.cpp
 cfrc session start 1873E 1874B --dir ./solutions
 cfrc session add <session-id> --problem 1875C --file ./c.cpp
@@ -123,7 +126,18 @@ cfrc session stop --retention submissions
 cfrc session sync <session-id>
 cfrc session show <session-id> --segments
 cfrc session snapshots <session-id>
+cfrc session segments <session-id>
+cfrc session split <session-id> --auto
+cfrc session assign <session-id> --file ./b.cpp --problem 1874B
+cfrc session unassign <session-id> --file ./b.cpp
+cfrc session merge <session-id> --segments 2,3
 cfrc session save <session-id> --mode activity
+cfrc session note <session-id> "binary search overflow bug"
+cfrc session feedback <session-id> too_easy
+cfrc session export <session-id> --format md --output report.md
+cfrc session compare <session-id> <other-session-id>
+cfrc session storage
+cfrc session prune --older-than 30 --mode activity --force
 cfrc session delete <session-id> --force
 cfrc session list
 
@@ -158,6 +172,8 @@ cfrc tui --refresh
 | `x` | Session: stop active session and choose retention mode |
 | `v` / `Enter` | Session: review selected history session or view selected snapshot |
 | `d` | Session: diff selected snapshot against the previous snapshot of that file |
+| `e` | Session: review segments (confirm / unassign / switch) |
+| `w` | Session: switch shared file to the next segment while active |
 | `m` / `D` | Session: change saved retention mode / delete session (with confirmation) |
 | `[` `]` | Snapshot viewer: previous/next snapshot |
 | `Esc` | Close viewer / leave review / cancel edit |

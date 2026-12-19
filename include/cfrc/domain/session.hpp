@@ -95,6 +95,9 @@ struct Session {
     std::int64_t heartbeat_at = 0;
     std::int64_t active_seconds = 0;
     std::int64_t idle_seconds = 0;
+    std::string watch_root;
+    bool watch_recursive = false;
+    std::vector<std::string> watch_extensions;
 
     bool operator==(const Session&) const = default;
 };

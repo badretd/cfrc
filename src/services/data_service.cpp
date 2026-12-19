@@ -27,6 +27,9 @@ DataStatus get_data_status(
     status.submissions = database.count_submissions(handle);
     status.feedback = database.count_feedback(handle);
     status.recommendation_history = database.count_recommendation_history(handle);
+    status.sessions = database.count_sessions(handle);
+    status.session_snapshots = database.count_session_snapshots_for_handle(handle);
+    status.session_storage_bytes = database.session_stored_bytes(handle);
 
     std::error_code ec;
     status.rating_cache_present = std::filesystem::exists(rating_cache_path(handle), ec);

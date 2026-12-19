@@ -3,6 +3,7 @@
 #include "cfrc/services/session_service.hpp"
 
 #include "cfrc/domain/session.hpp"
+#include "cfrc/domain/session_detect.hpp"
 #include "cfrc/infra/cache.hpp"
 #include "cfrc/infra/database.hpp"
 #include "cfrc/infra/file_watcher.hpp"
@@ -17,6 +18,7 @@
 #include <cstring>
 #include <filesystem>
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <memory>
 #include <random>
@@ -25,6 +27,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifdef _WIN32
@@ -411,6 +414,272 @@ std::string mapping_group_key(
     return "freeform:";
 }
 
+std::string normalize_extension(std::string ext) {
+    const auto first = ext.find_first_not_of(" .\t\r\n");
+    if (first == std::string::npos) {
+        return {};
+    }
+    ext = ext.substr(first);
+    while (!ext.empty() && (ext.back() == ' ' || ext.back() == '\t' || ext.back() == '\r' ||
+                            ext.back() == '\n' || ext.back() == '.')) {
+        ext.pop_back();
+    }
+    for (char& ch : ext) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return ext;
+}
+
+std::vector<std::string> normalize_extensions(const std::vector<std::string>& raw) {
+    std::vector<std::string> result;
+    for (const auto& ext : raw) {
+        auto normalized = normalize_extension(ext);
+        if (!normalized.empty()) {
+            result.push_back(std::move(normalized));
+        }
+    }
+    return result;
+}
+
+bool is_ignored_directory_name(const std::string& name) {
+    if (name.empty() || name.front() == '.') {
+        return true;
+    }
+    static const std::unordered_set<std::string> kIgnored = {
+        "build",
+        "bin",
+        "obj",
+        "target",
+        "node_modules",
+        "cmake-build-debug",
+        "cmake-build-release",
+        "cmake-build-relwithdebinfo",
+        "cache",
+        "__pycache__",
+    };
+    return kIgnored.count(name) != 0;
+}
+
+bool file_matches_extensions(const std::filesystem::path& path,
+                             const std::vector<std::string>& extensions) {
+    if (extensions.empty()) {
+        return true;
+    }
+    std::string ext = normalize_extension(path.extension().string());
+    for (const auto& allowed : extensions) {
+        if (ext == allowed) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void discover_directory_files(
+    const std::filesystem::path& root,
+    bool recursive,
+    const std::vector<std::string>& extensions,
+    std::int64_t max_file_bytes,
+    std::size_t max_files,
+    std::vector<std::filesystem::path>& out
+) {
+    std::error_code ec;
+    if (out.size() >= max_files) {
+        return;
+    }
+    auto handle_entry = [&](const std::filesystem::directory_entry& entry) {
+        if (out.size() >= max_files) {
+            return;
+        }
+        std::error_code entry_ec;
+        if (entry.is_directory(entry_ec)) {
+            if (recursive && !entry_ec &&
+                !is_ignored_directory_name(entry.path().filename().string())) {
+                discover_directory_files(
+                    entry.path(),
+                    recursive,
+                    extensions,
+                    max_file_bytes,
+                    max_files,
+                    out
+                );
+            }
+            return;
+        }
+        if (entry_ec || !entry.is_regular_file(entry_ec) || entry_ec) {
+            return;
+        }
+        const std::string filename = entry.path().filename().string();
+        if (!filename.empty() && filename.front() == '.') {
+            return;
+        }
+        if (!file_matches_extensions(entry.path(), extensions)) {
+            return;
+        }
+        try {
+            (void)read_file_state(entry.path(), max_file_bytes);
+        } catch (const FileWatcherError&) {
+            return;
+        }
+        out.push_back(absolute_normalized(entry.path()));
+    };
+
+    if (recursive) {
+        std::filesystem::recursive_directory_iterator it(
+            root,
+            std::filesystem::directory_options::skip_permission_denied,
+            ec
+        );
+        while (!ec && it != std::filesystem::recursive_directory_iterator{}) {
+            const auto& entry = *it;
+            if (entry.is_directory(ec) && !ec &&
+                is_ignored_directory_name(entry.path().filename().string())) {
+                it.disable_recursion_pending();
+                ++it;
+                continue;
+            }
+            if (!ec) {
+                handle_entry(entry);
+            }
+            it.increment(ec);
+        }
+        return;
+    }
+
+    for (const auto& entry : std::filesystem::directory_iterator(
+             root,
+             std::filesystem::directory_options::skip_permission_denied,
+             ec)) {
+        if (ec) {
+            break;
+        }
+        if (entry.is_directory(ec) && !ec &&
+            is_ignored_directory_name(entry.path().filename().string())) {
+            continue;
+        }
+        handle_entry(entry);
+    }
+}
+
+SessionSegment ensure_unassigned_segment(
+    CacheDatabase& database,
+    const std::string& session_id,
+    std::int64_t started_at
+) {
+    const auto segments = database.load_session_segments(session_id);
+    for (const auto& segment : segments) {
+        if (segment.source == "freeform" && segment.label == "unassigned") {
+            return segment;
+        }
+    }
+    SessionSegment placeholder;
+    placeholder.session_id = session_id;
+    placeholder.label = "unassigned";
+    placeholder.started_at = started_at;
+    placeholder.source = "freeform";
+    placeholder.confidence = "low";
+    placeholder.confirmed = false;
+    placeholder.status = "unknown";
+    database.insert_session_segment(placeholder);
+    return placeholder;
+}
+
+void discover_freestyle_into_session(
+    CacheDatabase& database,
+    const Config& cfg,
+    const Session& session
+) {
+    if (session.mode != SessionMode::Freestyle || session.watch_root.empty()) {
+        return;
+    }
+    std::error_code ec;
+    const bool root_is_dir = std::filesystem::is_directory(session.watch_root, ec);
+    FreestyleStartOptions options;
+    options.path = session.watch_root;
+    options.single_file = !root_is_dir;
+    options.recursive = session.watch_recursive;
+    options.extensions = session.watch_extensions;
+    std::vector<std::filesystem::path> discovered;
+    try {
+        discovered = discover_freestyle_files(cfg, options);
+    } catch (const std::exception& err) {
+        spdlog::warn("Freestyle discovery failed: {}", err.what());
+        return;
+    }
+    auto files = database.load_session_files(session.id);
+    std::set<std::string> known_paths;
+    for (const auto& file : files) {
+        known_paths.insert(file.path);
+    }
+    if (files.size() >= static_cast<std::size_t>(cfg.session.max_tracked_files)) {
+        return;
+    }
+    const std::int64_t now = unix_now();
+    const auto segments = database.load_session_segments(session.id);
+    if (segments.empty()) {
+        return;
+    }
+    const auto placeholder = ensure_unassigned_segment(database, session.id, now);
+    for (const auto& raw_path : discovered) {
+        if (database.load_session_files(session.id).size() >=
+            static_cast<std::size_t>(cfg.session.max_tracked_files)) {
+            break;
+        }
+        const auto path = absolute_normalized(raw_path);
+        const std::string path_string = path.string();
+        if (known_paths.count(path_string) != 0) {
+            continue;
+        }
+        FileState state;
+        try {
+            state = read_file_state(path, cfg.session.max_file_bytes);
+        } catch (const FileWatcherError& err) {
+            spdlog::warn("Skipping freestyle file {}: {}", path_string, err.what());
+            continue;
+        }
+        known_paths.insert(path_string);
+        SessionFile file;
+        file.session_id = session.id;
+        file.segment_id = placeholder.id;
+        file.path = path_string;
+        file.language = detect_language(file.path);
+        file.first_seen = now;
+        file.last_seen = now;
+        file.initial_hash = state.exists ? state.hash : "";
+        file.final_hash = file.initial_hash;
+        file.start_bytes = state.exists ? state.bytes : 0;
+        file.end_bytes = file.start_bytes;
+        file.end_lines = state.exists ? state.lines : 0;
+        file.active = state.exists;
+        database.insert_session_file(file);
+        database.upsert_session_segment_file(placeholder.id, file.id, now);
+
+        SessionEvent discovered_event;
+        discovered_event.session_id = session.id;
+        discovered_event.segment_id = placeholder.id;
+        discovered_event.file_id = file.id;
+        discovered_event.file_path = file.path;
+        discovered_event.ts = now;
+        discovered_event.kind = SessionEventKind::Note;
+        discovered_event.bytes = file.start_bytes;
+        discovered_event.lines = file.end_lines;
+        discovered_event.meta = "file_discovered";
+        database.insert_session_event(discovered_event);
+        if (state.exists) {
+            store_snapshot(
+                database,
+                cfg,
+                session,
+                placeholder,
+                file,
+                state,
+                SnapshotTrigger::Start,
+                "",
+                now
+            );
+        }
+    }
+}
+
 std::vector<MappingGroup> build_mapping_groups(
     const SessionStartOptions& options,
     std::int64_t max_file_bytes
@@ -524,11 +793,25 @@ void post_process_session(
     if (!session) {
         return;
     }
+    if (session->mode == SessionMode::Freestyle) {
+        try {
+            (void)split_freestyle_session(cfg, session_id);
+        } catch (const std::exception& err) {
+            spdlog::warn("Freestyle detection failed: {}", err.what());
+        }
+    }
     if (sync_before_stop && cfg.session.auto_sync_on_stop) {
         try {
             sync_session_submissions(cfg, session_id, false);
         } catch (const std::exception& err) {
             spdlog::warn("Automatic session submission sync failed: {}", err.what());
+        }
+    }
+    if (session->mode == SessionMode::Freestyle) {
+        try {
+            (void)split_freestyle_session(cfg, session_id);
+        } catch (const std::exception& err) {
+            spdlog::warn("Freestyle post-sync detection failed: {}", err.what());
         }
     }
     const RetentionMode mode = retention_override.value_or(session->retention);
@@ -699,6 +982,179 @@ Session start_session(
         );
     }
 
+    return session;
+}
+
+std::vector<std::filesystem::path> discover_freestyle_files(
+    const Config& cfg,
+    const FreestyleStartOptions& options
+) {
+    if (options.path.empty()) {
+        throw SessionError("Freestyle path must not be empty");
+    }
+    const auto path = absolute_normalized(options.path);
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(path, ec);
+    if (options.single_file) {
+        if (std::filesystem::is_directory(path, ec)) {
+            throw SessionError("Freestyle file path is a directory: " + path.string());
+        }
+        if (!exists) {
+            const auto parent = path.parent_path();
+            if (!parent.empty() && !std::filesystem::exists(parent, ec)) {
+                throw SessionError("Parent directory does not exist: " + parent.string());
+            }
+        } else if (!std::filesystem::is_regular_file(path, ec)) {
+            throw SessionError("Freestyle path is not a regular file: " + path.string());
+        }
+        return {path};
+    }
+    if (!exists) {
+        throw SessionError("Directory does not exist: " + path.string());
+    }
+    if (!std::filesystem::is_directory(path, ec)) {
+        throw SessionError("Freestyle directory path is not a directory: " + path.string());
+    }
+    const auto extensions = normalize_extensions(
+        options.extensions.empty() ? cfg.session.freestyle_extensions : options.extensions
+    );
+    std::vector<std::filesystem::path> files;
+    discover_directory_files(
+        path,
+        options.recursive,
+        extensions,
+        cfg.session.max_file_bytes,
+        static_cast<std::size_t>(cfg.session.max_tracked_files),
+        files
+    );
+    std::sort(files.begin(), files.end());
+    files.erase(std::unique(files.begin(), files.end()), files.end());
+    return files;
+}
+
+Session start_freestyle_session(
+    const Config& cfg,
+    const std::string& handle,
+    const FreestyleStartOptions& options
+) {
+    if (handle.empty()) {
+        throw SessionError("No Codeforces handle configured. Pass --handle or run `cfrc init`.");
+    }
+    if (options.path.empty()) {
+        throw SessionError("Freestyle path must not be empty");
+    }
+    const auto root = absolute_normalized(options.path);
+    std::error_code ec;
+    if (!options.single_file) {
+        if (!std::filesystem::exists(root, ec) ||
+            !std::filesystem::is_directory(root, ec)) {
+            throw SessionError("Directory does not exist: " + root.string());
+        }
+    } else if (std::filesystem::is_directory(root, ec)) {
+        throw SessionError("Freestyle file path is a directory: " + root.string());
+    }
+
+    const auto discovered = discover_freestyle_files(cfg, options);
+
+    CacheDatabase database;
+    if (const auto active = database.find_active_session(handle)) {
+        const std::int64_t now = unix_now();
+        if (session_is_stale(cfg, *active, now)) {
+            spdlog::warn(
+                "Recovering stale session {} (last heartbeat {})",
+                active->id,
+                active->heartbeat_at
+            );
+            finalize_session_internal(cfg, database, active->id, SessionStatus::Interrupted);
+        } else {
+            throw SessionError(
+                "An active session already exists for '" + handle + "': " + active->id +
+                ". Stop it first with `cfrc session stop --handle " + handle + "`."
+            );
+        }
+    }
+
+    const std::int64_t now = unix_now();
+    Session session;
+    session.id = make_session_id(now);
+    session.handle = handle;
+    session.mode = SessionMode::Freestyle;
+    session.label = options.label;
+    session.started_at = now;
+    session.status = SessionStatus::Active;
+    session.retention = cfg.session.default_retention;
+    session.watcher_pid = current_process_id();
+    session.heartbeat_at = now;
+    session.watch_root = root.string();
+    session.watch_recursive = options.recursive;
+    session.watch_extensions = normalize_extensions(
+        options.extensions.empty() ? cfg.session.freestyle_extensions : options.extensions
+    );
+    database.insert_session(session);
+
+    SessionSegment placeholder = ensure_unassigned_segment(database, session.id, now);
+
+    SessionEvent start_event;
+    start_event.session_id = session.id;
+    start_event.ts = now;
+    start_event.kind = SessionEventKind::SessionStart;
+    database.insert_session_event(start_event);
+
+    for (const auto& raw_path : discovered) {
+        const auto path = absolute_normalized(raw_path);
+        FileState state;
+        try {
+            state = read_file_state(path, cfg.session.max_file_bytes);
+        } catch (const FileWatcherError& err) {
+            if (options.single_file) {
+                database.delete_session(session.id);
+                throw SessionError(err.what());
+            }
+            spdlog::warn("Skipping freestyle file {}: {}", path.string(), err.what());
+            continue;
+        }
+        SessionFile file;
+        file.session_id = session.id;
+        file.segment_id = placeholder.id;
+        file.path = path.string();
+        file.language = detect_language(file.path);
+        file.first_seen = now;
+        file.last_seen = now;
+        file.initial_hash = state.exists ? state.hash : "";
+        file.final_hash = file.initial_hash;
+        file.start_bytes = state.exists ? state.bytes : 0;
+        file.end_bytes = file.start_bytes;
+        file.end_lines = state.exists ? state.lines : 0;
+        file.active = state.exists;
+        database.insert_session_file(file);
+        database.upsert_session_segment_file(placeholder.id, file.id, now);
+
+        SessionEvent discovered_event;
+        discovered_event.session_id = session.id;
+        discovered_event.segment_id = placeholder.id;
+        discovered_event.file_id = file.id;
+        discovered_event.file_path = file.path;
+        discovered_event.ts = now;
+        discovered_event.kind = SessionEventKind::Note;
+        discovered_event.bytes = file.start_bytes;
+        discovered_event.lines = file.end_lines;
+        discovered_event.meta = "file_discovered";
+        database.insert_session_event(discovered_event);
+
+        if (state.exists) {
+            store_snapshot(
+                database,
+                cfg,
+                session,
+                placeholder,
+                file,
+                state,
+                SnapshotTrigger::Start,
+                "",
+                now
+            );
+        }
+    }
     return session;
 }
 
@@ -1017,6 +1473,888 @@ SessionSegment switch_session_segment(
     return *target;
 }
 
+namespace {
+
+int confidence_rank(const std::string& confidence) {
+    if (confidence == "high") {
+        return 3;
+    }
+    if (confidence == "medium") {
+        return 2;
+    }
+    return 1;
+}
+
+std::string problem_segment_key(
+    const std::optional<int>& contest_id,
+    const std::string& problem_index,
+    const std::string& label
+) {
+    if (contest_id && !problem_index.empty()) {
+        return "p:" + std::to_string(*contest_id) + "/" + problem_index;
+    }
+    return "l:" + label;
+}
+
+void cleanup_empty_auto_segments(
+    CacheDatabase& database,
+    const std::string& session_id,
+    const std::set<int>& keep_ids
+) {
+    std::map<int, int> references;
+    for (const auto& event : database.load_session_events(session_id)) {
+        if (event.segment_id) {
+            ++references[*event.segment_id];
+        }
+    }
+    for (const auto& snapshot : database.load_session_snapshots(session_id, false)) {
+        if (snapshot.segment_id) {
+            ++references[*snapshot.segment_id];
+        }
+    }
+    for (const auto& file : database.load_session_files(session_id)) {
+        if (file.segment_id) {
+            ++references[*file.segment_id];
+        }
+    }
+    for (const auto& submission : database.load_session_submissions(session_id)) {
+        if (submission.segment_id) {
+            ++references[*submission.segment_id];
+        }
+    }
+    for (const auto& segment : database.load_session_segments(session_id)) {
+        if (keep_ids.count(segment.id) != 0 || segment.confirmed ||
+            segment.source == "manual") {
+            continue;
+        }
+        if (references[segment.id] == 0) {
+            database.delete_session_segment(segment.id);
+        }
+    }
+}
+
+void refresh_segment_bounds(
+    CacheDatabase& database,
+    const std::string& session_id,
+    SessionSegment& segment
+) {
+    const auto events = database.load_session_events(session_id);
+    const auto snapshots = database.load_session_snapshots(session_id, false);
+    const auto files = database.load_session_files(session_id);
+    const auto submissions = database.load_session_submissions(session_id);
+    std::int64_t started = segment.started_at > 0 ? segment.started_at : std::numeric_limits<std::int64_t>::max();
+    std::optional<std::int64_t> ended = segment.ended_at;
+    bool has_status_ok = false;
+    bool has_status_any = false;
+    for (const auto& event : events) {
+        if (event.segment_id && *event.segment_id == segment.id) {
+            started = std::min(started, event.ts);
+            ended = std::max(ended.value_or(event.ts), event.ts);
+        }
+    }
+    for (const auto& snapshot : snapshots) {
+        if (snapshot.segment_id && *snapshot.segment_id == segment.id) {
+            started = std::min(started, snapshot.ts);
+            ended = std::max(ended.value_or(snapshot.ts), snapshot.ts);
+        }
+    }
+    for (const auto& file : files) {
+        if (file.segment_id && *file.segment_id == segment.id) {
+            started = std::min(started, file.first_seen);
+            ended = std::max(ended.value_or(file.last_seen), file.last_seen);
+        }
+    }
+    for (const auto& submission : submissions) {
+        if (submission.segment_id && *submission.segment_id == segment.id) {
+            has_status_any = true;
+            if (submission.solved()) {
+                has_status_ok = true;
+            }
+            ended = std::max(ended.value_or(submission.creation_time_seconds),
+                             submission.creation_time_seconds);
+        }
+    }
+    if (started == std::numeric_limits<std::int64_t>::max()) {
+        started = segment.started_at;
+    }
+    segment.started_at = started;
+    segment.ended_at = ended;
+    if (has_status_ok) {
+        segment.status = "solved";
+    } else if (has_status_any) {
+        segment.status = "unsolved";
+    }
+    database.update_session_segment(segment);
+}
+
+} // namespace
+
+SessionSplitResult split_freestyle_session(
+    const Config& cfg,
+    const std::string& session_id
+) {
+    CacheDatabase database;
+    const auto session_opt = database.load_session(session_id);
+    if (!session_opt) {
+        throw SessionError("Session not found: " + session_id);
+    }
+    Session session = *session_opt;
+    if (session.mode != SessionMode::Freestyle) {
+        throw SessionError("`session split` is only available for freestyle sessions");
+    }
+
+    auto segments = database.load_session_segments(session_id);
+    auto files = database.load_session_files(session_id);
+    const auto events = database.load_session_events(session_id);
+    auto snapshots = database.load_session_snapshots(session_id, true);
+
+    auto is_placeholder = [](const SessionSegment& segment) {
+        return segment.source == "freeform" && segment.label == "unassigned";
+    };
+    auto is_processable = [&](const SessionSegment& segment) {
+        if (segment.source == "manual" || segment.confirmed) {
+            return false;
+        }
+        return true;
+    };
+
+    std::map<int, SessionSegment> segments_by_id;
+    for (const auto& segment : segments) {
+        segments_by_id.emplace(segment.id, segment);
+    }
+
+    std::set<int> old_processable_ids;
+    std::vector<SessionFile> process_files;
+    for (const auto& file : files) {
+        if (file.segment_id) {
+            const auto it = segments_by_id.find(*file.segment_id);
+            if (it != segments_by_id.end()) {
+                if (!is_processable(it->second)) {
+                    continue;
+                }
+                old_processable_ids.insert(it->second.id);
+            }
+        }
+        process_files.push_back(file);
+    }
+
+    const auto& cached_submissions = database.load_submissions(session.handle);
+    const std::int64_t grace = cfg.session.sync_grace_seconds;
+    const std::int64_t window_start = session.started_at - grace;
+    const std::int64_t window_end = session.ended_at.value_or(unix_now()) + grace;
+    std::vector<Submission> window_submissions;
+    for (const auto& submission : cached_submissions) {
+        if (submission.creation_time_seconds >= window_start &&
+            submission.creation_time_seconds <= window_end) {
+            window_submissions.push_back(submission);
+        }
+    }
+    std::sort(window_submissions.begin(), window_submissions.end(),
+        [](const Submission& lhs, const Submission& rhs) {
+            if (lhs.creation_time_seconds != rhs.creation_time_seconds) {
+                return lhs.creation_time_seconds < rhs.creation_time_seconds;
+            }
+            return lhs.id < rhs.id;
+        });
+
+    std::map<int, std::vector<std::int64_t>> activity_by_file;
+    for (const auto& event : events) {
+        if (event.file_id &&
+            (event.kind == SessionEventKind::Change || event.kind == SessionEventKind::Save)) {
+            activity_by_file[*event.file_id].push_back(event.ts);
+        }
+    }
+    for (auto& [file_id, ts_list] : activity_by_file) {
+        (void)file_id;
+        std::sort(ts_list.begin(), ts_list.end());
+    }
+
+    struct DetectionState {
+        std::optional<ProblemDetection> detection;
+        std::vector<std::pair<std::int64_t, ProblemRef>> submissions;
+        bool scratchpad = false;
+    };
+    std::map<int, DetectionState> states;
+
+    auto latest_snapshot_content = [&](int file_id) -> std::optional<std::string> {
+        std::optional<std::string> content;
+        for (const auto& snapshot : snapshots) {
+            if (snapshot.file_id && *snapshot.file_id == file_id && snapshot.content) {
+                content = snapshot.content;
+            }
+        }
+        return content;
+    };
+
+    for (const auto& file : process_files) {
+        std::optional<std::string> content;
+        try {
+            const FileState current = read_file_state(file.path, cfg.session.max_file_bytes);
+            if (current.exists) {
+                content = current.content;
+            }
+        } catch (const FileWatcherError&) {
+            // Fall through to latest snapshot content.
+        }
+        if (!content) {
+            content = latest_snapshot_content(file.id);
+        }
+        std::optional<ProblemDetection> detection;
+        if (content) {
+            detection = detect_problem_from_header(*content);
+        }
+        if (!detection) {
+            detection = detect_problem_from_path(file.path);
+        }
+        if (detection) {
+            for (const auto& submission : window_submissions) {
+                if (submission.contest_id == detection->problem.contest_id &&
+                    submission.problem_index == detection->problem.index) {
+                    detection->confidence = "high";
+                    detection->reason += " + matching submission";
+                    break;
+                }
+            }
+        }
+        states[file.id].detection = std::move(detection);
+    }
+
+    std::vector<SessionFile> unresolved;
+    for (const auto& file : process_files) {
+        if (!states[file.id].detection) {
+            unresolved.push_back(file);
+        }
+    }
+    if (!unresolved.empty() && !window_submissions.empty()) {
+        if (unresolved.size() == 1) {
+            auto& state = states[unresolved.front().id];
+            for (const auto& submission : window_submissions) {
+                state.submissions.emplace_back(
+                    submission.creation_time_seconds,
+                    ProblemRef{submission.contest_id, submission.problem_index}
+                );
+            }
+        } else {
+            for (const auto& submission : window_submissions) {
+                int best_file_id = -1;
+                std::int64_t best_ts = std::numeric_limits<std::int64_t>::min();
+                int ties = 0;
+                for (const auto& file : unresolved) {
+                    const auto it = activity_by_file.find(file.id);
+                    if (it == activity_by_file.end()) {
+                        continue;
+                    }
+                    std::int64_t latest_before = std::numeric_limits<std::int64_t>::min();
+                    for (std::int64_t ts : it->second) {
+                        if (ts <= submission.creation_time_seconds && ts > latest_before) {
+                            latest_before = ts;
+                        }
+                    }
+                    if (latest_before == std::numeric_limits<std::int64_t>::min()) {
+                        continue;
+                    }
+                    if (submission.creation_time_seconds - latest_before > 4 * 3600) {
+                        continue;
+                    }
+                    if (latest_before > best_ts) {
+                        best_ts = latest_before;
+                        best_file_id = file.id;
+                        ties = 1;
+                    } else if (latest_before == best_ts) {
+                        ++ties;
+                    }
+                }
+                if (best_file_id >= 0 && ties == 1) {
+                    states[best_file_id].submissions.emplace_back(
+                        submission.creation_time_seconds,
+                        ProblemRef{submission.contest_id, submission.problem_index}
+                    );
+                }
+            }
+        }
+    }
+    for (const auto& file : unresolved) {
+        auto& state = states[file.id];
+        if (state.detection || state.submissions.empty()) {
+            continue;
+        }
+        std::sort(state.submissions.begin(), state.submissions.end(),
+            [](const auto& lhs, const auto& rhs) {
+                return lhs.first < rhs.first;
+            });
+        std::set<std::string> distinct;
+        for (const auto& [ts, problem] : state.submissions) {
+            (void)ts;
+            distinct.insert(problem.key());
+        }
+        if (distinct.size() == 1) {
+            ProblemDetection detection;
+            detection.problem = state.submissions.front().second;
+            detection.source = "submission";
+            detection.confidence = "medium";
+            detection.reason = "Submission correlation";
+            state.detection = std::move(detection);
+        } else {
+            state.scratchpad = true;
+        }
+    }
+
+    const auto problem_catalog = database.load_problems();
+    auto lookup_problem = [&](const ProblemRef& ref) -> const Problem* {
+        for (const auto& problem : problem_catalog) {
+            if (problem.contest_id == ref.contest_id && problem.index == ref.index) {
+                return &problem;
+            }
+        }
+        return nullptr;
+    };
+
+    auto find_matching_segment = [&](const std::optional<int>& contest_id,
+                                     const std::string& problem_index,
+                                     const std::string& label) -> std::optional<std::size_t> {
+        for (std::size_t i = 0; i < segments.size(); ++i) {
+            const auto& segment = segments[i];
+            if (is_placeholder(segment)) {
+                continue;
+            }
+            if (contest_id && !problem_index.empty()) {
+                if (segment.contest_id && !segment.problem_index.empty() &&
+                    *segment.contest_id == *contest_id &&
+                    segment.problem_index == problem_index) {
+                    return i;
+                }
+            } else if (!label.empty() && segment.problem_index.empty() &&
+                       segment.label == label) {
+                return i;
+            }
+        }
+        return std::nullopt;
+    };
+
+    const bool auto_confirm_high = cfg.session.freestyle_auto_confirm == "high";
+    auto get_or_create_segment = [&](const std::optional<int>& contest_id,
+                                     const std::string& problem_index,
+                                     const std::string& label,
+                                     const std::string& source,
+                                     const std::string& confidence,
+                                     bool confirmed,
+                                     std::int64_t started_hint) -> SessionSegment {
+        const auto existing = find_matching_segment(contest_id, problem_index, label);
+        if (existing) {
+            auto& segment = segments[*existing];
+            bool changed = false;
+            if (segment.source != "manual") {
+                const int new_rank = confidence_rank(confidence);
+                const int old_rank = confidence_rank(segment.confidence);
+                if (new_rank > old_rank || (confirmed && !segment.confirmed) ||
+                    (segment.source == "freeform" && source != "freeform")) {
+                    segment.source = source;
+                    segment.confidence = confidence;
+                    segment.confirmed = segment.confirmed || confirmed;
+                    changed = true;
+                }
+            }
+            if (started_hint > 0 && started_hint < segment.started_at) {
+                segment.started_at = started_hint;
+                changed = true;
+            }
+            if (changed) {
+                database.update_session_segment(segment);
+            }
+            return segment;
+        }
+        SessionSegment segment;
+        segment.session_id = session_id;
+        segment.contest_id = contest_id;
+        if (contest_id && !problem_index.empty()) {
+            segment.problem_index = problem_index;
+            const ProblemRef ref{*contest_id, problem_index};
+            if (const auto* problem = lookup_problem(ref)) {
+                segment.problem_name = problem->name;
+                segment.problem_rating = problem->rating;
+                segment.problem_tags = problem->tags;
+            }
+        }
+        segment.label = label;
+        segment.started_at = started_hint > 0 ? started_hint : session.started_at;
+        segment.source = source;
+        segment.confidence = confidence;
+        segment.confirmed = confirmed;
+        segment.status = "unknown";
+        database.insert_session_segment(segment);
+        segments.push_back(segment);
+        segments_by_id[segment.id] = segment;
+        return segment;
+    };
+
+    auto ensure_local_placeholder = [&]() -> SessionSegment {
+        for (const auto& segment : segments) {
+            if (is_placeholder(segment)) {
+                return segment;
+            }
+        }
+        SessionSegment placeholder;
+        placeholder.session_id = session_id;
+        placeholder.label = "unassigned";
+        placeholder.started_at = session.started_at;
+        placeholder.source = "freeform";
+        placeholder.confidence = "low";
+        placeholder.confirmed = false;
+        placeholder.status = "unknown";
+        database.insert_session_segment(placeholder);
+        segments.push_back(placeholder);
+        segments_by_id[placeholder.id] = placeholder;
+        return placeholder;
+    };
+
+    auto move_file_activity = [&](SessionFile& file, int target_segment_id) {
+        database.reassign_session_file_range(
+            session_id,
+            file.id,
+            std::numeric_limits<std::int64_t>::min(),
+            std::numeric_limits<std::int64_t>::max(),
+            target_segment_id
+        );
+        file.segment_id = target_segment_id;
+        database.update_session_file(file);
+        database.upsert_session_segment_file(
+            target_segment_id,
+            file.id,
+            file.first_seen
+        );
+    };
+
+    std::set<int> touched_segments;
+    std::optional<int> placeholder_id;
+    for (auto& file : process_files) {
+        auto& state = states[file.id];
+        if (state.detection) {
+            const auto& detection = *state.detection;
+            const ProblemRef ref = detection.problem;
+            const bool confirmed = detection.confidence == "high" && auto_confirm_high;
+            const auto target = get_or_create_segment(
+                ref.contest_id,
+                ref.index,
+                "",
+                detection.source,
+                detection.confidence,
+                confirmed,
+                file.first_seen
+            );
+            move_file_activity(file, target.id);
+            touched_segments.insert(target.id);
+        } else if (state.scratchpad && !state.submissions.empty()) {
+            std::map<std::string, SessionSegment> target_by_key;
+            for (const auto& [ts, problem] : state.submissions) {
+                (void)ts;
+                const std::string key = problem.key();
+                if (target_by_key.count(key) != 0) {
+                    continue;
+                }
+                target_by_key.emplace(
+                    key,
+                    get_or_create_segment(
+                        problem.contest_id,
+                        problem.index,
+                        "",
+                        "inferred",
+                        "low",
+                        false,
+                        file.first_seen
+                    )
+                );
+            }
+            int last_target_id = target_by_key.begin()->second.id;
+            for (const auto& event : events) {
+                if (!event.file_id || *event.file_id != file.id) {
+                    continue;
+                }
+                const auto problem = problem_for_scratchpad_event(
+                    event.ts,
+                    state.submissions
+                );
+                if (!problem) {
+                    continue;
+                }
+                const auto it = target_by_key.find(problem->key());
+                if (it == target_by_key.end()) {
+                    continue;
+                }
+                database.update_session_event_segment(event.id, it->second.id);
+                last_target_id = it->second.id;
+            }
+            for (const auto& snapshot : snapshots) {
+                if (!snapshot.file_id || *snapshot.file_id != file.id) {
+                    continue;
+                }
+                const auto problem = problem_for_scratchpad_event(
+                    snapshot.ts,
+                    state.submissions
+                );
+                if (!problem) {
+                    continue;
+                }
+                const auto it = target_by_key.find(problem->key());
+                if (it == target_by_key.end()) {
+                    continue;
+                }
+                database.update_session_snapshot_segment(snapshot.id, it->second.id);
+                last_target_id = it->second.id;
+            }
+            file.segment_id = last_target_id;
+            database.update_session_file(file);
+            for (const auto& [key, target] : target_by_key) {
+                (void)key;
+                database.upsert_session_segment_file(target.id, file.id, file.first_seen);
+                touched_segments.insert(target.id);
+            }
+        } else {
+            const auto placeholder = ensure_local_placeholder();
+            placeholder_id = placeholder.id;
+            move_file_activity(file, placeholder.id);
+            touched_segments.insert(placeholder.id);
+        }
+    }
+
+    if (!old_processable_ids.empty()) {
+        std::set<int> keep = touched_segments;
+        if (placeholder_id) {
+            keep.insert(*placeholder_id);
+        }
+        keep.insert(old_processable_ids.begin(), old_processable_ids.end());
+        // Delete empty old auto segments but keep touched/new ones and manual/confirmed.
+        cleanup_empty_auto_segments(database, session_id, keep);
+        // Cleanup passes keep old ids, so explicitly remove old empty IDs that are not touched.
+        // Re-run with only touched + confirmed/manual handled by helper.
+        cleanup_empty_auto_segments(database, session_id, touched_segments);
+    }
+
+    for (const auto& segment : database.load_session_segments(session_id)) {
+        if (touched_segments.count(segment.id) != 0) {
+            SessionSegment working = segment;
+            refresh_segment_bounds(database, session_id, working);
+        }
+    }
+
+    SessionSplitResult result;
+    auto details = describe_session(cfg, session_id);
+    if (details) {
+        result.details = std::move(*details);
+    }
+    for (const auto& segment : result.details.segments) {
+        if (!segment.confirmed) {
+            ++result.proposed_segments;
+        }
+    }
+    return result;
+}
+
+SessionSegment assign_session_file(
+    const Config& cfg,
+    const std::string& session_id,
+    const std::filesystem::path& file_path,
+    std::optional<int> contest_id,
+    const std::string& problem_index,
+    const std::string& label,
+    std::optional<std::int64_t> from_ts,
+    std::optional<std::int64_t> to_ts
+) {
+    (void)cfg;
+    CacheDatabase database;
+    const auto session_opt = database.load_session(session_id);
+    if (!session_opt) {
+        throw SessionError("Session not found: " + session_id);
+    }
+    const Session session = *session_opt;
+    if (file_path.empty()) {
+        throw SessionError("Pass --file to assign a file");
+    }
+    const std::string wanted_path = absolute_normalized(file_path).string();
+    auto files = database.load_session_files(session_id);
+    SessionFile* file = nullptr;
+    for (auto& candidate : files) {
+        if (candidate.path == wanted_path) {
+            file = &candidate;
+            break;
+        }
+    }
+    if (file == nullptr) {
+        throw SessionError("File is not tracked by this session: " + wanted_path);
+    }
+    if ((!contest_id || problem_index.empty()) && label.empty()) {
+        throw SessionError("Pass a problem or label for the assignment target");
+    }
+
+    auto segments = database.load_session_segments(session_id);
+    auto match_segment = [&]() -> std::optional<std::size_t> {
+        for (std::size_t i = 0; i < segments.size(); ++i) {
+            const auto& segment = segments[i];
+            if (segment.source == "freeform" && segment.label == "unassigned") {
+                continue;
+            }
+            if (contest_id && !problem_index.empty()) {
+                if (segment.contest_id && !segment.problem_index.empty() &&
+                    *segment.contest_id == *contest_id &&
+                    segment.problem_index == problem_index) {
+                    return i;
+                }
+            } else if (!label.empty() && segment.problem_index.empty() &&
+                       segment.label == label) {
+                return i;
+            }
+        }
+        return std::nullopt;
+    };
+
+    SessionSegment target;
+    const auto existing = match_segment();
+    if (existing) {
+        target = segments[*existing];
+        target.confirmed = true;
+        target.source = "manual";
+        target.confidence = "high";
+        target.started_at = std::min(
+            target.started_at > 0 ? target.started_at : session.started_at,
+            from_ts.value_or(file->first_seen)
+        );
+        database.update_session_segment(target);
+    } else {
+        target.session_id = session_id;
+        target.contest_id = contest_id;
+        if (contest_id && !problem_index.empty()) {
+            target.problem_index = problem_index;
+            for (const auto& problem : database.load_problems()) {
+                if (problem.contest_id == *contest_id && problem.index == problem_index) {
+                    target.problem_name = problem.name;
+                    target.problem_rating = problem.rating;
+                    target.problem_tags = problem.tags;
+                    break;
+                }
+            }
+        }
+        target.label = label;
+        target.started_at = from_ts.value_or(file->first_seen);
+        target.source = "manual";
+        target.confidence = "high";
+        target.confirmed = true;
+        target.status = "unknown";
+        database.insert_session_segment(target);
+        segments.push_back(target);
+    }
+
+    const std::int64_t range_from = from_ts.value_or(
+        std::numeric_limits<std::int64_t>::min()
+    );
+    const std::int64_t range_to = to_ts.value_or(
+        std::numeric_limits<std::int64_t>::max()
+    );
+    const bool full_range = !from_ts.has_value() && !to_ts.has_value();
+    database.reassign_session_file_range(
+        session_id,
+        file->id,
+        range_from,
+        range_to,
+        target.id
+    );
+    if (full_range) {
+        file->segment_id = target.id;
+    } else {
+        const auto events = database.load_session_events(session_id);
+        const auto snapshots = database.load_session_snapshots(session_id, false);
+        std::int64_t max_ts = std::numeric_limits<std::int64_t>::min();
+        for (const auto& event : events) {
+            if (event.file_id && *event.file_id == file->id) {
+                max_ts = std::max(max_ts, event.ts);
+            }
+        }
+        for (const auto& snapshot : snapshots) {
+            if (snapshot.file_id && *snapshot.file_id == file->id) {
+                max_ts = std::max(max_ts, snapshot.ts);
+            }
+        }
+        if (max_ts >= range_from && max_ts <= range_to) {
+            file->segment_id = target.id;
+        }
+    }
+    database.update_session_file(*file);
+    database.upsert_session_segment_file(
+        target.id,
+        file->id,
+        from_ts.value_or(file->first_seen),
+        to_ts
+    );
+    refresh_segment_bounds(database, session_id, target);
+    cleanup_empty_auto_segments(database, session_id, {target.id});
+    return target;
+}
+
+void unassign_session_file(
+    const Config& cfg,
+    const std::string& session_id,
+    const std::optional<std::filesystem::path>& file_path,
+    std::optional<int> segment_id
+) {
+    (void)cfg;
+    CacheDatabase database;
+    const auto session_opt = database.load_session(session_id);
+    if (!session_opt) {
+        throw SessionError("Session not found: " + session_id);
+    }
+    const Session session = *session_opt;
+    auto segments = database.load_session_segments(session_id);
+    SessionSegment placeholder;
+    bool found_placeholder = false;
+    for (const auto& segment : segments) {
+        if (segment.source == "freeform" && segment.label == "unassigned") {
+            placeholder = segment;
+            found_placeholder = true;
+            break;
+        }
+    }
+    if (!found_placeholder) {
+        placeholder.session_id = session_id;
+        placeholder.label = "unassigned";
+        placeholder.started_at = session.started_at;
+        placeholder.source = "freeform";
+        placeholder.confidence = "low";
+        placeholder.confirmed = false;
+        placeholder.status = "unknown";
+        database.insert_session_segment(placeholder);
+    }
+    if (file_path && !file_path->empty()) {
+        const std::string wanted = absolute_normalized(*file_path).string();
+        auto files = database.load_session_files(session_id);
+        SessionFile* file = nullptr;
+        for (auto& candidate : files) {
+            if (candidate.path == wanted) {
+                file = &candidate;
+                break;
+            }
+        }
+        if (file == nullptr) {
+            throw SessionError("File is not tracked by this session: " + wanted);
+        }
+        database.reassign_session_file_range(
+            session_id,
+            file->id,
+            std::numeric_limits<std::int64_t>::min(),
+            std::numeric_limits<std::int64_t>::max(),
+            placeholder.id
+        );
+        file->segment_id = placeholder.id;
+        database.update_session_file(*file);
+        database.upsert_session_segment_file(placeholder.id, file->id, file->first_seen);
+    } else if (segment_id) {
+        if (*segment_id == placeholder.id) {
+            return;
+        }
+        const auto segments_now = database.load_session_segments(session_id);
+        const auto it = std::find_if(segments_now.begin(), segments_now.end(),
+            [&](const SessionSegment& segment) { return segment.id == *segment_id; });
+        if (it == segments_now.end()) {
+            throw SessionError("Segment not found: " + std::to_string(*segment_id));
+        }
+        database.update_session_segment_references(session_id, *segment_id, placeholder.id);
+        database.delete_session_segment(*segment_id);
+    } else {
+        throw SessionError("Pass --file or --segment to unassign");
+    }
+    refresh_segment_bounds(database, session_id, placeholder);
+    cleanup_empty_auto_segments(database, session_id, {placeholder.id});
+}
+
+SessionSegment merge_session_segments(
+    const Config& cfg,
+    const std::string& session_id,
+    const std::vector<int>& segment_ids
+) {
+    (void)cfg;
+    if (segment_ids.size() < 2) {
+        throw SessionError("Pass at least two segment IDs to merge");
+    }
+    CacheDatabase database;
+    const auto session_opt = database.load_session(session_id);
+    if (!session_opt) {
+        throw SessionError("Session not found: " + session_id);
+    }
+    auto segments = database.load_session_segments(session_id);
+    std::unordered_set<int> unique_ids;
+    std::vector<SessionSegment> selected;
+    for (int id : segment_ids) {
+        if (!unique_ids.insert(id).second) {
+            continue;
+        }
+        const auto it = std::find_if(segments.begin(), segments.end(),
+            [&](const SessionSegment& segment) { return segment.id == id; });
+        if (it == segments.end()) {
+            throw SessionError("Segment not found: " + std::to_string(id));
+        }
+        selected.push_back(*it);
+    }
+    if (selected.size() < 2) {
+        throw SessionError("Pass at least two distinct segment IDs to merge");
+    }
+    SessionSegment target = selected.front();
+    for (std::size_t i = 1; i < selected.size(); ++i) {
+        const auto& source = selected[i];
+        database.update_session_segment_references(session_id, source.id, target.id);
+        database.delete_session_segment(source.id);
+        target.started_at = std::min(target.started_at, source.started_at);
+        if (source.ended_at) {
+            target.ended_at = std::max(
+                target.ended_at.value_or(*source.ended_at),
+                *source.ended_at
+            );
+        }
+        if (source.status == "solved") {
+            target.status = "solved";
+        }
+        if (target.label.empty() && !source.label.empty() && target.problem_index.empty()) {
+            target.label = source.label;
+        }
+    }
+    target.source = "manual";
+    target.confidence = "high";
+    target.confirmed = true;
+    database.update_session_segment(target);
+    for (const auto& file : database.load_session_files(session_id)) {
+        if (file.segment_id && *file.segment_id == target.id) {
+            database.upsert_session_segment_file(target.id, file.id, file.first_seen);
+        }
+    }
+    return target;
+}
+
+SessionSegment confirm_session_segment(
+    const Config& cfg,
+    const std::string& session_id,
+    int segment_id
+) {
+    (void)cfg;
+    CacheDatabase database;
+    if (!database.load_session(session_id)) {
+        throw SessionError("Session not found: " + session_id);
+    }
+    auto segments = database.load_session_segments(session_id);
+    for (auto& segment : segments) {
+        if (segment.id == segment_id) {
+            segment.confirmed = true;
+            database.update_session_segment(segment);
+            return segment;
+        }
+    }
+    throw SessionError("Segment not found: " + std::to_string(segment_id));
+}
+
+void set_session_note(const std::string& session_id, const std::string& note) {
+    CacheDatabase database;
+    if (!database.load_session(session_id)) {
+        throw SessionError("Session not found: " + session_id);
+    }
+    database.update_session_note(session_id, note);
+}
+
+
 int watch_session(const Config& cfg, const std::string& session_id) {
     CacheDatabase database;
     auto session_opt = database.load_session(session_id);
@@ -1038,7 +2376,8 @@ int watch_session(const Config& cfg, const std::string& session_id) {
 
     auto initial_segments = database.load_session_segments(session_id);
     auto initial_files = database.load_session_files(session_id);
-    if (initial_segments.empty() || initial_files.empty()) {
+    if (initial_segments.empty() ||
+        (initial_files.empty() && session.watch_root.empty())) {
         throw SessionError("Session " + session_id + " has no tracked components");
     }
 
@@ -1080,7 +2419,8 @@ int watch_session(const Config& cfg, const std::string& session_id) {
         std::max(10, cfg.session.poll_interval_ms)
     );
 
-    auto poll_all = [&]() {
+    auto poll_all = [&]() -> bool {
+        bool changed_any = false;
         const auto files = database.load_session_files(session_id);
         const auto segments = database.load_session_segments(session_id);
         std::map<int, SessionSegment> segments_by_id;
@@ -1120,10 +2460,12 @@ int watch_session(const Config& cfg, const std::string& session_id) {
                     now
                 );
                 segments_by_id[working_segment.id] = working_segment;
+                changed_any = true;
             } catch (const FileWatcherError& err) {
                 spdlog::warn("Session watcher: {}", err.what());
             }
         }
+        return changed_any;
     };
 
     auto interval_snapshots = [&]() {
@@ -1174,6 +2516,9 @@ int watch_session(const Config& cfg, const std::string& session_id) {
     };
 
     bool stopped_by_signal = false;
+    auto last_activity = std::chrono::steady_clock::now();
+    auto last_discovery = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+    auto last_auto_sync = std::chrono::steady_clock::now();
     while (true) {
         if (g_stop_signal != 0) {
             stopped_by_signal = true;
@@ -1194,10 +2539,48 @@ int watch_session(const Config& cfg, const std::string& session_id) {
         }
         session = *current;
 
-        poll_all();
+        const auto steady_now = std::chrono::steady_clock::now();
+        if (session.mode == SessionMode::Freestyle &&
+            steady_now - last_discovery >= std::chrono::milliseconds(250)) {
+            try {
+                discover_freestyle_into_session(database, cfg, session);
+            } catch (const std::exception& err) {
+                spdlog::warn("Freestyle discovery error: {}", err.what());
+            }
+            last_discovery = steady_now;
+        }
+        const bool changed = poll_all();
+        if (changed) {
+            last_activity = steady_now;
+        }
         interval_snapshots();
 
-        const auto steady_now = std::chrono::steady_clock::now();
+        if (cfg.session.idle_auto_stop_minutes > 0 &&
+            steady_now - last_activity >=
+                std::chrono::minutes(cfg.session.idle_auto_stop_minutes)) {
+            spdlog::info(
+                "Auto-stopping idle session {} after {} minute(s) without activity",
+                session_id,
+                cfg.session.idle_auto_stop_minutes
+            );
+            stopped_by_signal = true;
+            break;
+        }
+        if (cfg.session.auto_sync_interval_seconds > 0 &&
+            steady_now - last_auto_sync >=
+                std::chrono::seconds(cfg.session.auto_sync_interval_seconds)) {
+            try {
+                (void)sync_session_submissions(cfg, session_id, false);
+                if (session.mode == SessionMode::Freestyle) {
+                    (void)split_freestyle_session(cfg, session_id);
+                }
+            } catch (const std::exception& err) {
+                spdlog::debug("Periodic session sync skipped: {}", err.what());
+            }
+            last_auto_sync = steady_now;
+            database.update_session_watcher(session_id, current_process_id(), unix_now());
+            last_heartbeat = steady_now;
+        }
         if (steady_now - last_heartbeat >= heartbeat_interval) {
             database.update_session_watcher(session_id, current_process_id(), unix_now());
             last_heartbeat = steady_now;

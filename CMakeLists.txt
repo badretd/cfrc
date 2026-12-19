@@ -88,6 +88,7 @@ add_library(cfrc_core STATIC
     src/domain/rating.cpp
     src/domain/recommendation.cpp
     src/domain/session.cpp
+    src/domain/session_detect.cpp
     src/infra/cache.cpp
     src/infra/codeforces.cpp
     src/infra/config.cpp

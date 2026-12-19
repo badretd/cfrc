@@ -4,6 +4,7 @@
 
 #include "cfrc/app.hpp"
 #include "cfrc/domain/session.hpp"
+#include "cfrc/domain/session_detect.hpp"
 #include "cfrc/infra/cache.hpp"
 #include "cfrc/infra/config.hpp"
 #include "cfrc/infra/database.hpp"
@@ -936,4 +937,356 @@ TEST_CASE("cfrc sync links cached submissions to existing sessions", "[session][
     const auto second_sync = nlohmann::json::parse(run_cli_json(config_path, {"sync"}));
     REQUIRE(second_sync["sessions"]["updated"] == 0);
     REQUIRE(second_sync["sessions"]["submissions"] == 1);
+}
+
+TEST_CASE("Freestyle detection helpers recognize headers, filenames and scratchpads", "[session][freestyle][detect]") {
+    const auto url = cfrc::detect_problem_from_header(
+        "// https://codeforces.com/contest/1873/problem/E\nint main(){}\n"
+    );
+    REQUIRE(url.has_value());
+    REQUIRE(url->problem.contest_id == 1873);
+    REQUIRE(url->problem.index == "E");
+    REQUIRE(url->source == "url");
+    REQUIRE(url->confidence == "high");
+
+    const auto problemset_url = cfrc::detect_problem_from_header(
+        "# see https://codeforces.com/problemset/problem/1874/B\n"
+    );
+    REQUIRE(problemset_url.has_value());
+    REQUIRE(problemset_url->problem.contest_id == 1874);
+    REQUIRE(problemset_url->problem.index == "B");
+
+    const auto cf_comment = cfrc::detect_problem_from_header("// CF 1875C\n");
+    REQUIRE(cf_comment.has_value());
+    REQUIRE(cf_comment->problem.contest_id == 1875);
+    REQUIRE(cf_comment->problem.index == "C");
+
+    const auto hash_comment = cfrc::detect_problem_from_header("# CF_1876_A\n");
+    REQUIRE(hash_comment.has_value());
+    REQUIRE(hash_comment->problem.contest_id == 1876);
+    REQUIRE(hash_comment->problem.index == "A");
+
+    for (const std::string path : {
+             "/tmp/1873E.cpp", "/tmp/1873_E.py", "/tmp/1873-E.cpp",
+             "/tmp/1873/E.cpp", "/tmp/cf_1873E.cpp"}) {
+        const auto detection = cfrc::detect_problem_from_path(path);
+        REQUIRE(detection.has_value());
+        REQUIRE(detection->problem.contest_id == 1873);
+        REQUIRE(detection->problem.index == "E");
+        REQUIRE(detection->source == "filename");
+        REQUIRE(detection->confidence == "medium");
+    }
+    REQUIRE_FALSE(cfrc::detect_problem_from_path("/tmp/main.cpp").has_value());
+    REQUIRE_FALSE(cfrc::detect_problem_from_path("/tmp/12345.cpp").has_value());
+
+    const std::vector<std::pair<std::int64_t, cfrc::ProblemRef>> submissions = {
+        {100, {1873, "E"}},
+        {200, {1874, "B"}},
+    };
+    REQUIRE(cfrc::problem_for_scratchpad_event(50, submissions)->contest_id == 1873);
+    REQUIRE(cfrc::problem_for_scratchpad_event(150, submissions)->contest_id == 1874);
+    REQUIRE(cfrc::problem_for_scratchpad_event(250, submissions)->contest_id == 1874);
+}
+
+TEST_CASE("Freestyle directory scan, watcher discovery and auto detection", "[session][freestyle][cli]") {
+    TempDir dir;
+    clear_override_env();
+    const auto cache_dir = dir.path / "cache";
+    ScopedEnv cache_dir_env("CFRC_CACHE_DIR", cache_dir.string().c_str());
+    const auto cfg = make_session_config();
+
+    const auto watch_dir = dir.path / "watch";
+    fs::create_directories(watch_dir / "nested");
+    fs::create_directories(watch_dir / "build");
+    fs::create_directories(watch_dir / ".hidden");
+    write_file(watch_dir / "1873E.cpp", "// https://codeforces.com/contest/1873/problem/E\nint main(){}\n");
+    write_file(watch_dir / "1874B.py", "print(1)\n");
+    write_file(watch_dir / "notes.txt", "ignored\n");
+    write_file(watch_dir / "nested" / "1875C.cpp", "int main(){}\n");
+    write_file(watch_dir / "build" / "1876D.cpp", "int main(){}\n");
+    write_file(watch_dir / ".hidden" / "1877E.cpp", "int main(){}\n");
+
+    cfrc::FreestyleStartOptions options;
+    options.path = watch_dir;
+    options.single_file = false;
+    const auto discovered = cfrc::discover_freestyle_files(cfg, options);
+    REQUIRE(discovered.size() == 2);
+    auto recursive_options = options;
+    recursive_options.recursive = true;
+    const auto recursive_files = cfrc::discover_freestyle_files(cfg, recursive_options);
+    REQUIRE(recursive_files.size() == 3);
+
+    const auto config_path = dir.path / "config.toml";
+    cfrc::ConfigManager::save(cfg, config_path);
+    const auto dry_run = nlohmann::json::parse(
+        run_cli_json(config_path, {
+            "session", "freestyle", "--dir", watch_dir.string(), "--dry-run"
+        })
+    );
+    REQUIRE(dry_run["count"] == 2);
+
+    const auto session = cfrc::start_freestyle_session(cfg, "tourist", options);
+    REQUIRE(session.mode == cfrc::SessionMode::Freestyle);
+    auto details = cfrc::describe_session(cfg, session.id);
+    REQUIRE(details.has_value());
+    REQUIRE(details->files.size() == 2);
+    REQUIRE(details->segments.size() == 1);
+    REQUIRE(details->segments[0].label == "unassigned");
+    REQUIRE_FALSE(details->segments[0].confirmed);
+
+    std::thread watcher_thread([&]() { cfrc::watch_session(cfg, session.id); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(220));
+    write_file(watch_dir / "1873E.cpp",
+               "// https://codeforces.com/contest/1873/problem/E\nint main(){ return 0; }\n");
+    write_file(watch_dir / "1875C.cpp", "int main(){ return 1; }\n");
+    std::this_thread::sleep_for(std::chrono::milliseconds(420));
+    cfrc::stop_session(cfg, "tourist", "", std::nullopt, false);
+    watcher_thread.join();
+
+    details = cfrc::describe_session(cfg, session.id);
+    REQUIRE(details.has_value());
+    REQUIRE(details->files.size() == 3);
+    bool found_1873 = false;
+    bool found_1874 = false;
+    bool found_1875 = false;
+    for (const auto& segment : details->segments) {
+        if (segment.contest_id && segment.problem_index == "E" &&
+            *segment.contest_id == 1873) {
+            found_1873 = true;
+            REQUIRE(segment.source == "url");
+            REQUIRE(segment.confidence == "high");
+            REQUIRE(segment.confirmed);
+        }
+        if (segment.contest_id && segment.problem_index == "B" &&
+            *segment.contest_id == 1874) {
+            found_1874 = true;
+            REQUIRE(segment.confidence == "medium");
+            REQUIRE_FALSE(segment.confirmed);
+        }
+        if (segment.contest_id && segment.problem_index == "C" &&
+            *segment.contest_id == 1875) {
+            found_1875 = true;
+            REQUIRE(segment.problem_index == "C");
+            REQUIRE_FALSE(segment.confirmed);
+        }
+    }
+    REQUIRE(found_1873);
+    REQUIRE(found_1874);
+    REQUIRE(found_1875);
+
+    const auto split = cfrc::split_freestyle_session(cfg, session.id);
+    REQUIRE(split.details.session.id == session.id);
+    REQUIRE(split.proposed_segments >= 2);
+
+    const auto segments_json = nlohmann::json::parse(
+        run_cli_json(config_path, {"session", "segments", session.id})
+    );
+    REQUIRE(segments_json.is_array());
+    REQUIRE(segments_json.size() == details->segments.size());
+}
+
+TEST_CASE("Freestyle assign, confirm, merge and unassign operations", "[session][freestyle][review]") {
+    TempDir dir;
+    clear_override_env();
+    const auto cache_dir = dir.path / "cache";
+    ScopedEnv cache_dir_env("CFRC_CACHE_DIR", cache_dir.string().c_str());
+    const auto cfg = make_session_config();
+    const auto config_path = dir.path / "config.toml";
+    cfrc::ConfigManager::save(cfg, config_path);
+
+    const auto watch_dir = dir.path / "watch";
+    fs::create_directories(watch_dir);
+    const auto a_path = watch_dir / "1873E.cpp";
+    const auto b_path = watch_dir / "1874B.py";
+    write_file(a_path, "int main(){}\n");
+    write_file(b_path, "print(1)\n");
+
+    cfrc::FreestyleStartOptions options;
+    options.path = watch_dir;
+    options.single_file = false;
+    const auto session = cfrc::start_freestyle_session(cfg, "tourist", options);
+    std::thread watcher_thread([&]() { cfrc::watch_session(cfg, session.id); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(180));
+    write_file(a_path, "int main(){ return 2; }\n");
+    write_file(b_path, "print(2)\n");
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    cfrc::stop_session(cfg, "tourist", "", std::nullopt, false);
+    watcher_thread.join();
+
+    auto details = cfrc::describe_session(cfg, session.id);
+    REQUIRE(details.has_value());
+    int seg_a = 0;
+    int seg_b = 0;
+    for (const auto& segment : details->segments) {
+        if (segment.contest_id && *segment.contest_id == 1873) {
+            seg_a = segment.id;
+        }
+        if (segment.contest_id && *segment.contest_id == 1874) {
+            seg_b = segment.id;
+        }
+    }
+    REQUIRE(seg_a > 0);
+    REQUIRE(seg_b > 0);
+    REQUIRE(seg_a != seg_b);
+
+    const auto confirmed = cfrc::confirm_session_segment(cfg, session.id, seg_a);
+    REQUIRE(confirmed.confirmed);
+    const auto assigned = cfrc::assign_session_file(
+        cfg, session.id, b_path, 1874, "B", "", std::nullopt, std::nullopt
+    );
+    REQUIRE(assigned.confirmed);
+    REQUIRE(assigned.source == "manual");
+
+    const auto merged = cfrc::merge_session_segments(cfg, session.id, {seg_a, seg_b});
+    REQUIRE(merged.id == seg_a);
+    REQUIRE(merged.confirmed);
+    details = cfrc::describe_session(cfg, session.id);
+    REQUIRE(details->segments.size() <= 2);
+
+    cfrc::unassign_session_file(cfg, session.id, b_path, std::nullopt);
+    details = cfrc::describe_session(cfg, session.id);
+    bool has_unassigned = false;
+    for (const auto& segment : details->segments) {
+        if (segment.label == "unassigned" && segment.source == "freeform") {
+            has_unassigned = true;
+        }
+    }
+    REQUIRE(has_unassigned);
+    REQUIRE(details->files.size() == 2);
+}
+
+TEST_CASE("Freestyle scratchpad file splits across problem submissions", "[session][freestyle][scratchpad]") {
+    TempDir dir;
+    clear_override_env();
+    const auto cache_dir = dir.path / "cache";
+    ScopedEnv cache_dir_env("CFRC_CACHE_DIR", cache_dir.string().c_str());
+    const auto cfg = make_session_config();
+    const auto file_path = dir.path / "scratch.cpp";
+    write_file(file_path, "// start\n");
+
+    cfrc::FreestyleStartOptions options;
+    options.path = file_path;
+    options.single_file = true;
+    const auto session = cfrc::start_freestyle_session(cfg, "tourist", options);
+    const auto t = session.started_at;
+
+    write_file(file_path, "// first solution\n");
+    REQUIRE(cfrc::snapshot_session(cfg, session.id, t + 5));
+    write_file(file_path, "// second solution\n");
+    REQUIRE(cfrc::snapshot_session(cfg, session.id, t + 15));
+
+    std::thread watcher_thread([&]() { cfrc::watch_session(cfg, session.id); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    cfrc::stop_session(cfg, "tourist", "", std::nullopt, false);
+    watcher_thread.join();
+
+    cfrc::CacheDatabase database;
+    database.replace_submissions(
+        "tourist",
+        {
+            {701, 1873, "E", "OK", t + 10},
+            {702, 1874, "B", "WRONG_ANSWER", t + 20},
+        },
+        cfg.api_url,
+        cfrc::unix_now()
+    );
+    const auto split = cfrc::split_freestyle_session(cfg, session.id);
+    bool has_1873 = false;
+    bool has_1874 = false;
+    for (const auto& segment : split.details.segments) {
+        if (segment.contest_id && *segment.contest_id == 1873) {
+            has_1873 = true;
+            REQUIRE(segment.source == "inferred");
+            REQUIRE(segment.confidence == "low");
+            REQUIRE_FALSE(segment.confirmed);
+        }
+        if (segment.contest_id && *segment.contest_id == 1874) {
+            has_1874 = true;
+            REQUIRE(segment.source == "inferred");
+            REQUIRE_FALSE(segment.confirmed);
+        }
+    }
+    REQUIRE(has_1873);
+    REQUIRE(has_1874);
+}
+
+TEST_CASE("Session polish commands: note, export, compare, feedback, storage and prune", "[session][cli][polish]") {
+    TempDir dir;
+    clear_override_env();
+    const auto cache_dir = dir.path / "cache";
+    ScopedEnv cache_dir_env("CFRC_CACHE_DIR", cache_dir.string().c_str());
+    const auto cfg = make_session_config();
+    const auto config_path = dir.path / "config.toml";
+    cfrc::ConfigManager::save(cfg, config_path);
+
+    const auto file_path = dir.path / "main.cpp";
+    write_file(file_path, "int main() {}\n");
+    cfrc::SessionStartOptions options;
+    options.contest_id = 1873;
+    options.problem_index = "E";
+    options.file_path = file_path;
+    const auto session = cfrc::start_session(cfg, "tourist", options);
+    std::thread watcher_thread([&]() { cfrc::watch_session(cfg, session.id); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    cfrc::stop_session(cfg, "tourist", "", std::nullopt, false);
+    watcher_thread.join();
+
+    const auto note_json = nlohmann::json::parse(
+        run_cli_json(config_path, {"session", "note", session.id, "binary search bug"})
+    );
+    REQUIRE(note_json["note"] == "binary search bug");
+    REQUIRE(cfrc::get_session(session.id)->note == "binary search bug");
+
+    const auto export_path = dir.path / "report.md";
+    const auto export_json = nlohmann::json::parse(run_cli_json(config_path, {
+        "session", "export", session.id, "--format", "md", "--output", export_path.string()
+    }));
+    REQUIRE(export_json["format"] == "md");
+    REQUIRE(fs::exists(export_path));
+    std::ifstream export_in(export_path);
+    std::ostringstream export_content;
+    export_content << export_in.rdbuf();
+    REQUIRE(export_content.str().find("# Session " + session.id) != std::string::npos);
+    REQUIRE(export_content.str().find("binary search bug") != std::string::npos);
+
+    const auto export_json_path = dir.path / "report.json";
+    run_cli_json(config_path, {
+        "session", "export", session.id, "--format", "json", "--output", export_json_path.string()
+    });
+    REQUIRE(fs::exists(export_json_path));
+    std::ifstream json_in(export_json_path);
+    std::ostringstream json_content;
+    json_content << json_in.rdbuf();
+    REQUIRE(nlohmann::json::parse(json_content.str())["id"] == session.id);
+
+    const auto compare_json = nlohmann::json::parse(
+        run_cli_json(config_path, {"session", "compare", session.id, session.id})
+    );
+    REQUIRE(compare_json["left"]["id"] == session.id);
+    REQUIRE(compare_json["right"]["id"] == session.id);
+
+    const auto feedback_json = nlohmann::json::parse(
+        run_cli_json(config_path, {"session", "feedback", session.id, "too_easy"})
+    );
+    REQUIRE(feedback_json["feedback"] == "too_easy");
+    cfrc::CacheDatabase database;
+    const auto feedback = database.get_feedback("tourist", 1873, "E");
+    REQUIRE(feedback.has_value());
+    REQUIRE(feedback->kind == cfrc::FeedbackKind::TooEasy);
+
+    const auto storage_json = nlohmann::json::parse(
+        run_cli_json(config_path, {"session", "storage"})
+    );
+    REQUIRE(storage_json["sessions"] == 1);
+    REQUIRE(storage_json["snapshots"].get<int>() >= 1);
+    REQUIRE(storage_json["stored_bytes"].get<int>() > 0);
+
+    const auto prune_json = nlohmann::json::parse(
+        run_cli_json(config_path, {"session", "prune", "--older-than", "1", "--mode", "activity", "--force"})
+    );
+    REQUIRE(prune_json["pruned"] == 0);
+
+    const auto data_json = nlohmann::json::parse(run_cli_json(config_path, {"data", "status"}));
+    REQUIRE(data_json["sessions"] == 1);
+    REQUIRE(data_json["session_storage_bytes"].get<int>() > 0);
 }

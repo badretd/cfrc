@@ -43,6 +43,16 @@ struct SessionBulkSyncResult {
     std::size_t session_submissions = 0;
 };
 
+struct FreestyleStartOptions {
+    std::filesystem::path path;
+    bool single_file = false;
+    bool recursive = false;
+    bool dry_run = false;
+    std::string label;
+    std::vector<std::string> extensions;
+};
+
+
 struct SessionDetails {
     Session session;
     std::vector<SessionSegment> segments;
@@ -53,6 +63,11 @@ struct SessionDetails {
     SessionSummary summary;
     SessionSubmissionStats submission_stats;
     SessionTimeline timeline;
+};
+
+struct SessionSplitResult {
+    SessionDetails details;
+    std::size_t proposed_segments = 0;
 };
 
 /// Creates a new active session, segment/file rows, start event and start snapshots.
@@ -81,6 +96,62 @@ SessionSegment switch_session_segment(
     const std::filesystem::path& file_path = {},
     std::int64_t now = 0
 );
+
+/// Discovers files for a freestyle session (directory scan or explicit file).
+std::vector<std::filesystem::path> discover_freestyle_files(
+    const Config& cfg,
+    const FreestyleStartOptions& options
+);
+
+/// Starts a freestyle session with an unassigned placeholder segment.
+Session start_freestyle_session(
+    const Config& cfg,
+    const std::string& handle,
+    const FreestyleStartOptions& options
+);
+
+/// Runs the freestyle detection pipeline and updates/proposes segments.
+SessionSplitResult split_freestyle_session(
+    const Config& cfg,
+    const std::string& session_id
+);
+
+/// Assigns a file (or a timestamp range of it) to a problem segment.
+SessionSegment assign_session_file(
+    const Config& cfg,
+    const std::string& session_id,
+    const std::filesystem::path& file_path,
+    std::optional<int> contest_id,
+    const std::string& problem_index,
+    const std::string& label = "",
+    std::optional<std::int64_t> from_ts = std::nullopt,
+    std::optional<std::int64_t> to_ts = std::nullopt
+);
+
+/// Moves all activity of a file or segment back to the unassigned bucket.
+void unassign_session_file(
+    const Config& cfg,
+    const std::string& session_id,
+    const std::optional<std::filesystem::path>& file_path = std::nullopt,
+    std::optional<int> segment_id = std::nullopt
+);
+
+/// Merges segments into the first given segment.
+SessionSegment merge_session_segments(
+    const Config& cfg,
+    const std::string& session_id,
+    const std::vector<int>& segment_ids
+);
+
+/// Confirms a proposed segment (used by CLI/TUI review).
+SessionSegment confirm_session_segment(
+    const Config& cfg,
+    const std::string& session_id,
+    int segment_id
+);
+
+/// Updates a session's free-form note.
+void set_session_note(const std::string& session_id, const std::string& note);
 
 /// Runs the foreground polling watcher for all session files until Ctrl+C or
 /// `session stop`, then finalizes the session.

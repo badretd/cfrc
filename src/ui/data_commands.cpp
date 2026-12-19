@@ -73,6 +73,9 @@ void setup_data_command(CLI::App& app, const GlobalOptions& global_opts) {
                     {"submissions", status.submissions},
                     {"feedback", status.feedback},
                     {"recommendation_history", status.recommendation_history},
+                    {"sessions", status.sessions},
+                    {"session_snapshots", status.session_snapshots},
+                    {"session_storage_bytes", status.session_storage_bytes},
                     {"rating_cache_present", status.rating_cache_present},
                 }.dump(2) << '\n';
                 return;
@@ -84,6 +87,9 @@ void setup_data_command(CLI::App& app, const GlobalOptions& global_opts) {
             std::cout << "Submissions cached: " << status.submissions << '\n';
             std::cout << "Feedback entries: " << status.feedback << '\n';
             std::cout << "Recommendation history: " << status.recommendation_history << '\n';
+            std::cout << "Sessions: " << status.sessions
+                      << "  (snapshots: " << status.session_snapshots
+                      << ", stored: " << status.session_storage_bytes << " bytes)\n";
             std::cout << "Rating cache: " << (status.rating_cache_present ? "present" : "missing") << '\n';
             return;
         }

@@ -84,6 +84,7 @@ enum class SessionModal {
     StopRetention,
     SaveRetention,
     DeleteConfirm,
+    SegmentReview,
 };
 
 struct SessionUiState {
@@ -1369,6 +1370,7 @@ std::vector<std::string> session_modal_labels(SessionModal modal) {
         };
     case SessionModal::DeleteConfirm:
         return {"Cancel", "Delete session permanently"};
+    case SessionModal::SegmentReview:
     case SessionModal::None:
         break;
     }
@@ -1411,6 +1413,8 @@ Element render_session_modal(const UiState& state, bool use_color) {
     case SessionModal::DeleteConfirm:
         title = "Delete session " + state.session.modal_target_id + "?";
         break;
+    case SessionModal::SegmentReview:
+        return text("");
     case SessionModal::None:
         return text("");
     }
@@ -1520,6 +1524,64 @@ Element session_history_row(
     return line;
 }
 
+Element render_segment_review_modal(
+    const UiState& state,
+    const SessionDetails* details,
+    bool use_color
+) {
+    Elements rows;
+    rows.push_back(accent_text("Review segments", use_color) | bold);
+    if (details == nullptr || details->segments.empty()) {
+        rows.push_back(text(" "));
+        rows.push_back(text("No segments to review.") | dim);
+        rows.push_back(text("Esc close") | dim);
+        return vbox(std::move(rows)) | flex;
+    }
+    rows.push_back(text("Session " + details->session.id + "  \xC2\xB7  " +
+                        std::to_string(details->segments.size()) + " segment(s)") | dim);
+    rows.push_back(text(" "));
+    const int count = static_cast<int>(details->segments.size());
+    const int selected_index = std::clamp(state.session.modal_index, 0, count - 1);
+    for (int i = 0; i < count; ++i) {
+        const auto& segment = details->segments[static_cast<std::size_t>(i)];
+        const bool selected = i == selected_index;
+        const std::string marker = selected ? "\xE2\x80\xBA " : "  ";
+        std::string extra = segment.label;
+        if (!segment.problem_name.empty()) {
+            if (!extra.empty()) {
+                extra += " / ";
+            }
+            extra += segment.problem_name;
+        }
+        Element line = hbox({
+            selected ? accent_text(marker, use_color) : text(marker),
+            text("#" + ui::pad_left(std::to_string(segment.id), 2) + " "),
+            text(ui::pad_right(ui::truncate_text(tui_segment_label(segment), 10), 10)) | bold,
+            text(" "),
+            text(ui::pad_right(ui::truncate_text(segment.status, 8), 8)),
+            text(" "),
+            text(ui::pad_right(segment.source + "/" + segment.confidence, 16)),
+            text(" "),
+            styled_text(
+                segment.confirmed ? "confirmed" : "proposed ",
+                segment.confirmed ? Color::Green : Color::Yellow,
+                use_color
+            ),
+            text("  "),
+            text(ui::truncate_text(extra, 24)) | dim,
+        });
+        if (selected) {
+            line = line | bold;
+        }
+        rows.push_back(line);
+    }
+    rows.push_back(text(" "));
+    rows.push_back(text(
+        "c confirm segment  \xC2\xB7  u unassign  \xC2\xB7  w switch shared file (active session)  \xC2\xB7  Esc close"
+    ) | dim);
+    return vbox(std::move(rows)) | flex;
+}
+
 Element render_session_screen(
     UiState& state,
     const Config& cfg,
@@ -1529,6 +1591,10 @@ Element render_session_screen(
 ) {
     (void)handle;
     (void)config_path;
+    const SessionDetails* details = current_session_details(state);
+    if (state.session.modal == SessionModal::SegmentReview) {
+        return render_segment_review_modal(state, details, use_color);
+    }
     if (state.session.modal != SessionModal::None) {
         return render_session_modal(state, use_color);
     }
@@ -1537,7 +1603,6 @@ Element render_session_screen(
     }
 
     const auto term = Terminal::Size();
-    const SessionDetails* details = current_session_details(state);
     if (details == nullptr) {
         Elements rows;
         rows.push_back(hbox({
@@ -1766,6 +1831,9 @@ std::string session_footer_hint(const UiState& state) {
     if (state.session.start_prompt) {
         return "type file path  \xC2\xB7  Enter start session  \xC2\xB7  Esc cancel";
     }
+    if (state.session.modal == SessionModal::SegmentReview) {
+        return "\xE2\x86\x91\xE2\x86\x93 select  \xC2\xB7  c confirm  \xC2\xB7  u unassign  \xC2\xB7  w switch  \xC2\xB7  Esc close";
+    }
     if (state.session.modal != SessionModal::None) {
         return "\xE2\x86\x91\xE2\x86\x93 choose  \xC2\xB7  Enter confirm  \xC2\xB7  Esc cancel";
     }
@@ -1775,11 +1843,11 @@ std::string session_footer_hint(const UiState& state) {
     const SessionDetails* details = current_session_details(state);
     if (details != nullptr) {
         if (!state.session.review_id.empty()) {
-            return "\xE2\x86\x91\xE2\x86\x93 snapshots  \xC2\xB7  v view  \xC2\xB7  d diff  \xC2\xB7  m save mode  \xC2\xB7  D delete  \xC2\xB7  Esc back";
+            return "\xE2\x86\x91\xE2\x86\x93 snapshots  \xC2\xB7  v view  \xC2\xB7  d diff  \xC2\xB7  e segments  \xC2\xB7  m save  \xC2\xB7  D delete  \xC2\xB7  Esc back";
         }
-        return "\xE2\x86\x91\xE2\x86\x93 snapshots  \xC2\xB7  v view  \xC2\xB7  d diff  \xC2\xB7  x stop  \xC2\xB7  Tab switch  \xC2\xB7  r refresh";
+        return "\xE2\x86\x91\xE2\x86\x93 snapshots  \xC2\xB7  v view  \xC2\xB7  d diff  \xC2\xB7  e segments  \xC2\xB7  w switch  \xC2\xB7  x stop  \xC2\xB7  r refresh";
     }
-    return "\xE2\x86\x91\xE2\x86\x93 select  \xC2\xB7  Enter review  \xC2\xB7  m save mode  \xC2\xB7  D delete  \xC2\xB7  Tab switch";
+    return "\xE2\x86\x91\xE2\x86\x93 select  \xC2\xB7  Enter review  \xC2\xB7  e segments  \xC2\xB7  m save  \xC2\xB7  D delete  \xC2\xB7  Tab switch";
 }
 
 Element render_help_screen(bool use_color) {
@@ -1817,6 +1885,8 @@ Element render_help_screen(bool use_color) {
     rows.push_back(text("  Enter / v                     review selected session or view snapshot"));
     rows.push_back(text("  d                             diff selected snapshot vs previous"));
     rows.push_back(text("  x                             stop active session (retention modal)"));
+    rows.push_back(text("  e                             review/confirm/merge/unassign segments"));
+    rows.push_back(text("  w                             switch shared file to next segment (active)"));
     rows.push_back(text("  m / D                         save retention mode / delete session"));
     rows.push_back(text("  Esc                           close viewer or leave review"));
     rows.push_back(text("Settings") | dim);
@@ -2493,6 +2563,102 @@ void run_tui(const GlobalOptions& global_opts, bool force_refresh) {
             return true;
         }
 
+        if (state.session.modal == SessionModal::SegmentReview) {
+            const SessionDetails* details = current_session_details(state);
+            const int count = details ? static_cast<int>(details->segments.size()) : 0;
+            auto close_modal = [&]() {
+                state.session.modal = SessionModal::None;
+                state.session.modal_target_id.clear();
+            };
+            if (event == Event::Escape) {
+                close_modal();
+                return true;
+            }
+            if (count <= 0 || details == nullptr) {
+                close_modal();
+                return true;
+            }
+            auto move_segment = [&](int delta) {
+                state.session.modal_index = std::clamp(
+                    state.session.modal_index + delta, 0, count - 1
+                );
+            };
+            if (event == Event::ArrowUp || event == Event::Character('k')) {
+                move_segment(-1);
+                return true;
+            }
+            if (event == Event::ArrowDown || event == Event::Character('j')) {
+                move_segment(1);
+                return true;
+            }
+            if (event == Event::Home) {
+                state.session.modal_index = 0;
+                return true;
+            }
+            if (event == Event::End) {
+                state.session.modal_index = count - 1;
+                return true;
+            }
+            state.session.modal_index = std::clamp(state.session.modal_index, 0, count - 1);
+            const auto& segment = details->segments[static_cast<std::size_t>(state.session.modal_index)];
+            if (event == Event::Character('c') || event == Event::Character('C')) {
+                try {
+                    confirm_session_segment(cfg, details->session.id, segment.id);
+                    refresh_session_tui_state(cfg, handle, state, true);
+                    set_transient_status(
+                        state, status_timer,
+                        "Confirmed segment #" + std::to_string(segment.id)
+                    );
+                } catch (const std::exception& err) {
+                    set_transient_status(state, status_timer, std::string("Confirm failed: ") + err.what());
+                }
+                return true;
+            }
+            if (event == Event::Character('u') || event == Event::Character('U')) {
+                try {
+                    unassign_session_file(cfg, details->session.id, std::nullopt, segment.id);
+                    refresh_session_tui_state(cfg, handle, state, true);
+                    set_transient_status(
+                        state, status_timer,
+                        "Unassigned segment #" + std::to_string(segment.id)
+                    );
+                } catch (const std::exception& err) {
+                    set_transient_status(state, status_timer, std::string("Unassign failed: ") + err.what());
+                }
+                return true;
+            }
+            if (event == Event::Character('w') || event == Event::Character('W')) {
+                if (!state.session.active || !state.session.review_id.empty()) {
+                    set_transient_status(state, status_timer, "Switch is only available for an active session");
+                    return true;
+                }
+                if (details->files.size() != 1) {
+                    set_transient_status(state, status_timer, "Session tracks multiple files; use CLI session switch --file");
+                    return true;
+                }
+                try {
+                    switch_session_segment(
+                        cfg,
+                        state.session.active->session.id,
+                        segment.contest_id,
+                        segment.problem_index,
+                        segment.label,
+                        details->files.front().path
+                    );
+                    refresh_session_tui_state(cfg, handle, state, true);
+                    state.session.modal_index = 0;
+                    set_transient_status(
+                        state, status_timer,
+                        "Switched file to " + tui_segment_label(segment)
+                    );
+                } catch (const std::exception& err) {
+                    set_transient_status(state, status_timer, std::string("Switch failed: ") + err.what());
+                }
+                return true;
+            }
+            return true;
+        }
+
         if (state.session.modal != SessionModal::None) {
             const auto labels = session_modal_labels(state.session.modal);
             const int option_count = static_cast<int>(labels.size());
@@ -3091,6 +3257,57 @@ void run_tui(const GlobalOptions& global_opts, bool force_refresh) {
                     }
                     return true;
                 }
+                if (event == Event::Character('e') || event == Event::Character('E')) {
+                    if (!details->segments.empty()) {
+                        state.session.modal = SessionModal::SegmentReview;
+                        state.session.modal_index = 0;
+                        state.session.modal_target_id = details->session.id;
+                        clear_status(state, status_timer);
+                    } else {
+                        set_transient_status(state, status_timer, "No segments to review");
+                    }
+                    return true;
+                }
+                if (event == Event::Character('w') || event == Event::Character('W')) {
+                    if (state.session.review_id.empty() && state.session.active) {
+                        if (details->files.size() == 1 && details->segments.size() > 1) {
+                            const int current_seg_id = details->files.front().segment_id.value_or(-1);
+                            int current_index = 0;
+                            for (int i = 0; i < static_cast<int>(details->segments.size()); ++i) {
+                                if (details->segments[static_cast<std::size_t>(i)].id == current_seg_id) {
+                                    current_index = i;
+                                    break;
+                                }
+                            }
+                            const auto& next_segment = details->segments[
+                                static_cast<std::size_t>((current_index + 1) %
+                                    static_cast<int>(details->segments.size()))
+                            ];
+                            try {
+                                switch_session_segment(
+                                    cfg,
+                                    details->session.id,
+                                    next_segment.contest_id,
+                                    next_segment.problem_index,
+                                    next_segment.label,
+                                    details->files.front().path
+                                );
+                                refresh_session_tui_state(cfg, handle, state, false);
+                                set_transient_status(
+                                    state, status_timer,
+                                    "Switched to " + tui_segment_label(next_segment)
+                                );
+                            } catch (const std::exception& err) {
+                                set_transient_status(state, status_timer, std::string("Switch failed: ") + err.what());
+                            }
+                        } else {
+                            set_transient_status(state, status_timer, "Switch requires an active single-file multi-segment session");
+                        }
+                    } else {
+                        set_transient_status(state, status_timer, "Switch is only available for an active session");
+                    }
+                    return true;
+                }
                 if (event == Event::Character('x') || event == Event::Character('X')) {
                     if (state.session.review_id.empty() && state.session.active) {
                         state.session.modal = SessionModal::StopRetention;
@@ -3171,6 +3388,14 @@ void run_tui(const GlobalOptions& global_opts, bool force_refresh) {
                 event == Event::Character('V')) {
                 state.session.review_id = state.session.history[selected_index].session.id;
                 state.session.snapshot_list = {};
+                clear_status(state, status_timer);
+                return true;
+            }
+            if (event == Event::Character('e') || event == Event::Character('E')) {
+                state.session.review_id = state.session.history[selected_index].session.id;
+                state.session.modal = SessionModal::SegmentReview;
+                state.session.modal_index = 0;
+                state.session.modal_target_id = state.session.review_id;
                 clear_status(state, status_timer);
                 return true;
             }
