@@ -100,6 +100,7 @@ std::vector<std::string> preference_keys() {
         "target_solve_probability",
         "revisit_cooldown_days",
         "allow_recently_attempted",
+        "hide_tags",
         "min_rating",
         "max_rating",
         "include_tags",
@@ -119,6 +120,9 @@ std::string preference_value_string(const UserPreferences& prefs, const std::str
     }
     if (key == "allow_recently_attempted") {
         return prefs.allow_recently_attempted ? "true" : "false";
+    }
+    if (key == "hide_tags") {
+        return prefs.hide_tags ? "true" : "false";
     }
     if (key == "min_rating") {
         return prefs.min_rating ? std::to_string(*prefs.min_rating) : "unset";
@@ -148,6 +152,8 @@ void set_preference_value(
         prefs.revisit_cooldown_days = parse_int(value, key);
     } else if (key == "allow_recently_attempted") {
         prefs.allow_recently_attempted = parse_bool(value, key);
+    } else if (key == "hide_tags") {
+        prefs.hide_tags = parse_bool(value, key);
     } else if (key == "min_rating") {
         prefs.min_rating = parse_optional_rating(value, key);
     } else if (key == "max_rating") {
@@ -160,7 +166,7 @@ void set_preference_value(
         throw ConfigError(
             "Unknown preference '" + key +
             "'. Valid keys: default_limit, target_solve_probability, "
-            "revisit_cooldown_days, allow_recently_attempted, min_rating, "
+            "revisit_cooldown_days, allow_recently_attempted, hide_tags, min_rating, "
             "max_rating, include_tags, exclude_tags"
         );
     }

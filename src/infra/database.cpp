@@ -6,6 +6,8 @@
 
 #include <sqlite3.h>
 
+#include <nlohmann/json.hpp>
+
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -76,6 +78,20 @@ public:
         );
     }
 
+    void bind_blob(int index, const std::string& value) {
+        check_sqlite(
+            sqlite3_bind_blob(
+                stmt_,
+                index,
+                value.data(),
+                static_cast<int>(value.size()),
+                SQLITE_TRANSIENT
+            ),
+            db_,
+            "Failed to bind blob"
+        );
+    }
+
     void bind_null(int index) {
         check_sqlite(sqlite3_bind_null(stmt_, index), db_, "Failed to bind null");
     }
@@ -116,6 +132,18 @@ public:
     std::string column_text(int column) const {
         const unsigned char* text = sqlite3_column_text(stmt_, column);
         return text != nullptr ? reinterpret_cast<const char*>(text) : "";
+    }
+
+    std::optional<std::string> column_blob(int column) const {
+        if (column_is_null(column)) {
+            return std::nullopt;
+        }
+        const void* data = sqlite3_column_blob(stmt_, column);
+        const int bytes = sqlite3_column_bytes(stmt_, column);
+        if (data == nullptr || bytes <= 0) {
+            return std::string{};
+        }
+        return std::string(static_cast<const char*>(data), static_cast<std::size_t>(bytes));
     }
 
 private:
@@ -236,6 +264,123 @@ CREATE TABLE IF NOT EXISTS feedback (
     kind TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     PRIMARY KEY (handle, contest_id, problem_index)
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id             TEXT PRIMARY KEY,
+    handle         TEXT NOT NULL,
+    mode           TEXT NOT NULL DEFAULT 'problem',
+    label          TEXT,
+    started_at     INTEGER NOT NULL,
+    ended_at       INTEGER,
+    status         TEXT NOT NULL DEFAULT 'active',
+    retention      TEXT NOT NULL DEFAULT 'all',
+    note           TEXT,
+    watcher_pid    INTEGER,
+    heartbeat_at   INTEGER,
+    active_seconds INTEGER DEFAULT 0,
+    idle_seconds   INTEGER DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS session_segments (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id     TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    contest_id     INTEGER,
+    problem_index  TEXT,
+    problem_name   TEXT,
+    problem_rating INTEGER,
+    problem_tags   TEXT,
+    label          TEXT,
+    started_at     INTEGER NOT NULL,
+    ended_at       INTEGER,
+    source         TEXT NOT NULL DEFAULT 'explicit',
+    confidence     TEXT NOT NULL DEFAULT 'high',
+    confirmed      INTEGER NOT NULL DEFAULT 1,
+    status         TEXT NOT NULL DEFAULT 'unknown'
+);
+
+CREATE INDEX IF NOT EXISTS idx_session_segments_session
+    ON session_segments(session_id, started_at);
+
+CREATE TABLE IF NOT EXISTS session_files (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id     TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    segment_id     INTEGER REFERENCES session_segments(id) ON DELETE SET NULL,
+    path           TEXT NOT NULL,
+    language       TEXT,
+    first_seen     INTEGER NOT NULL,
+    last_seen      INTEGER NOT NULL,
+    initial_hash   TEXT,
+    final_hash     TEXT,
+    start_bytes    INTEGER DEFAULT 0,
+    end_bytes      INTEGER DEFAULT 0,
+    end_lines      INTEGER DEFAULT 0,
+    active         INTEGER NOT NULL DEFAULT 1,
+    UNIQUE(session_id, path)
+);
+
+CREATE INDEX IF NOT EXISTS idx_session_files_segment
+    ON session_files(segment_id);
+
+CREATE TABLE IF NOT EXISTS session_segment_files (
+    segment_id     INTEGER NOT NULL REFERENCES session_segments(id) ON DELETE CASCADE,
+    file_id        INTEGER NOT NULL REFERENCES session_files(id) ON DELETE CASCADE,
+    start_ts       INTEGER,
+    end_ts         INTEGER,
+    PRIMARY KEY (segment_id, file_id)
+);
+
+CREATE TABLE IF NOT EXISTS session_events (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id     TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    segment_id     INTEGER REFERENCES session_segments(id) ON DELETE SET NULL,
+    file_id        INTEGER REFERENCES session_files(id) ON DELETE SET NULL,
+    file_path      TEXT,
+    ts             INTEGER NOT NULL,
+    kind           TEXT NOT NULL,
+    added_lines    INTEGER DEFAULT 0,
+    removed_lines  INTEGER DEFAULT 0,
+    added_chars    INTEGER DEFAULT 0,
+    removed_chars  INTEGER DEFAULT 0,
+    bytes          INTEGER DEFAULT 0,
+    lines          INTEGER DEFAULT 0,
+    patch          TEXT,
+    snapshot_id    INTEGER,
+    submission_id  INTEGER,
+    meta           TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_session_events_session_ts
+    ON session_events(session_id, ts);
+CREATE INDEX IF NOT EXISTS idx_session_events_file_ts
+    ON session_events(file_id, ts);
+
+CREATE TABLE IF NOT EXISTS session_snapshots (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id     TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    segment_id     INTEGER REFERENCES session_segments(id) ON DELETE SET NULL,
+    file_id        INTEGER REFERENCES session_files(id) ON DELETE CASCADE,
+    ts             INTEGER NOT NULL,
+    trigger        TEXT NOT NULL,
+    label          TEXT,
+    hash           TEXT NOT NULL,
+    size_bytes     INTEGER NOT NULL,
+    lines          INTEGER NOT NULL,
+    content        BLOB,
+    submission_id  INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_session_snapshots_file_ts
+    ON session_snapshots(file_id, ts);
+
+CREATE TABLE IF NOT EXISTS session_submissions (
+    session_id     TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    submission_id  INTEGER NOT NULL,
+    segment_id     INTEGER REFERENCES session_segments(id) ON DELETE SET NULL,
+    verdict        TEXT NOT NULL,
+    creation_time_seconds INTEGER NOT NULL,
+    source         TEXT NOT NULL DEFAULT 'sync',
+    PRIMARY KEY (session_id, submission_id)
 );
 )SQL";
 
@@ -656,6 +801,11 @@ void CacheDatabase::delete_user_submissions(const std::string& handle) {
 void CacheDatabase::delete_user_data(const std::string& handle) {
     Transaction transaction(impl_->db);
     {
+        Statement statement(impl_->db, "DELETE FROM sessions WHERE handle = ?;");
+        statement.bind(1, handle);
+        statement.step();
+    }
+    {
         Statement statement(impl_->db, "DELETE FROM submissions WHERE handle = ?;");
         statement.bind(1, handle);
         statement.step();
@@ -683,6 +833,7 @@ void CacheDatabase::delete_user_data(const std::string& handle) {
 
 void CacheDatabase::clear_all_cache() {
     Transaction transaction(impl_->db);
+    exec_sql(impl_->db, "DELETE FROM sessions;");
     exec_sql(impl_->db, "DELETE FROM recommendation_history;");
     exec_sql(impl_->db, "DELETE FROM feedback;");
     exec_sql(impl_->db, "DELETE FROM submissions;");
@@ -690,6 +841,472 @@ void CacheDatabase::clear_all_cache() {
     exec_sql(impl_->db, "DELETE FROM problems;");
     exec_sql(impl_->db, "DELETE FROM sync_state;");
     transaction.commit();
+}
+
+namespace {
+
+template <typename T>
+void bind_optional_int(Statement& stmt, int index, const std::optional<T>& value) {
+    if (value) {
+        stmt.bind(index, static_cast<std::int64_t>(*value));
+    } else {
+        stmt.bind_null(index);
+    }
+}
+
+Session read_session_row(Statement& stmt) {
+    Session session;
+    session.id = stmt.column_text(0);
+    session.handle = stmt.column_text(1);
+    session.mode = parse_session_mode(stmt.column_text(2)).value_or(SessionMode::Problem);
+    session.label = stmt.column_text(3);
+    session.started_at = stmt.column_int64(4);
+    if (!stmt.column_is_null(5)) {
+        session.ended_at = stmt.column_int64(5);
+    }
+    session.status = parse_session_status(stmt.column_text(6)).value_or(SessionStatus::Active);
+    session.retention = parse_retention_mode(stmt.column_text(7)).value_or(RetentionMode::All);
+    session.note = stmt.column_text(8);
+    session.watcher_pid = stmt.column_int64(9);
+    session.heartbeat_at = stmt.column_int64(10);
+    session.active_seconds = stmt.column_int64(11);
+    session.idle_seconds = stmt.column_int64(12);
+    return session;
+}
+
+const char* kSessionSelect =
+    "SELECT id, handle, mode, label, started_at, ended_at, status, retention, note, "
+    "watcher_pid, heartbeat_at, active_seconds, idle_seconds FROM sessions ";
+
+} // namespace
+
+void CacheDatabase::insert_session(const Session& session) {
+    Statement statement(
+        impl_->db,
+        "INSERT INTO sessions(id, handle, mode, label, started_at, ended_at, status, retention, "
+        "note, watcher_pid, heartbeat_at, active_seconds, idle_seconds) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
+    );
+    statement.bind(1, session.id);
+    statement.bind(2, session.handle);
+    statement.bind(3, session_mode_to_string(session.mode));
+    statement.bind(4, session.label);
+    statement.bind(5, session.started_at);
+    bind_optional_int(statement, 6, session.ended_at);
+    statement.bind(7, session_status_to_string(session.status));
+    statement.bind(8, retention_mode_to_string(session.retention));
+    statement.bind(9, session.note);
+    statement.bind(10, session.watcher_pid);
+    statement.bind(11, session.heartbeat_at);
+    statement.bind(12, session.active_seconds);
+    statement.bind(13, session.idle_seconds);
+    statement.step();
+}
+
+void CacheDatabase::update_session_status(const std::string& id, SessionStatus status) {
+    Statement statement(impl_->db, "UPDATE sessions SET status = ? WHERE id = ?;");
+    statement.bind(1, session_status_to_string(status));
+    statement.bind(2, id);
+    statement.step();
+}
+
+void CacheDatabase::update_session_watcher(
+    const std::string& id,
+    std::int64_t watcher_pid,
+    std::int64_t heartbeat_at
+) {
+    Statement statement(
+        impl_->db,
+        "UPDATE sessions SET watcher_pid = ?, heartbeat_at = ? WHERE id = ?;"
+    );
+    statement.bind(1, watcher_pid);
+    statement.bind(2, heartbeat_at);
+    statement.bind(3, id);
+    statement.step();
+}
+
+void CacheDatabase::update_session_retention(const std::string& id, RetentionMode retention) {
+    Statement statement(impl_->db, "UPDATE sessions SET retention = ? WHERE id = ?;");
+    statement.bind(1, retention_mode_to_string(retention));
+    statement.bind(2, id);
+    statement.step();
+}
+
+void CacheDatabase::finalize_session(
+    const std::string& id,
+    SessionStatus status,
+    std::int64_t ended_at,
+    std::int64_t active_seconds,
+    std::int64_t idle_seconds
+) {
+    Statement statement(
+        impl_->db,
+        "UPDATE sessions SET status = ?, ended_at = ?, active_seconds = ?, idle_seconds = ? "
+        "WHERE id = ?;"
+    );
+    statement.bind(1, session_status_to_string(status));
+    statement.bind(2, ended_at);
+    statement.bind(3, active_seconds);
+    statement.bind(4, idle_seconds);
+    statement.bind(5, id);
+    statement.step();
+}
+
+std::optional<Session> CacheDatabase::load_session(const std::string& id) const {
+    Statement statement(impl_->db, (std::string(kSessionSelect) + "WHERE id = ?;").c_str());
+    statement.bind(1, id);
+    if (!statement.step()) {
+        return std::nullopt;
+    }
+    return read_session_row(statement);
+}
+
+std::optional<Session> CacheDatabase::find_active_session(const std::string& handle) const {
+    Statement statement(
+        impl_->db,
+        (std::string(kSessionSelect) +
+         "WHERE handle = ? AND status IN ('active', 'stopping') "
+         "ORDER BY started_at DESC, id DESC LIMIT 1;").c_str()
+    );
+    statement.bind(1, handle);
+    if (!statement.step()) {
+        return std::nullopt;
+    }
+    return read_session_row(statement);
+}
+
+std::vector<Session> CacheDatabase::list_sessions(const std::string& handle, std::size_t limit) const {
+    std::vector<Session> sessions;
+    Statement statement(
+        impl_->db,
+        (std::string(kSessionSelect) +
+         "WHERE handle = ? ORDER BY started_at DESC, id DESC LIMIT ?;").c_str()
+    );
+    statement.bind(1, handle);
+    statement.bind(2, static_cast<std::int64_t>(limit));
+    while (statement.step()) {
+        sessions.push_back(read_session_row(statement));
+    }
+    return sessions;
+}
+
+void CacheDatabase::insert_session_segment(SessionSegment& segment) {
+    Statement statement(
+        impl_->db,
+        "INSERT INTO session_segments(session_id, contest_id, problem_index, problem_name, "
+        "problem_rating, problem_tags, label, started_at, ended_at, source, confidence, "
+        "confirmed, status) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
+    );
+    statement.bind(1, segment.session_id);
+    bind_optional_int(statement, 2, segment.contest_id);
+    if (!segment.problem_index.empty() || segment.contest_id) {
+        statement.bind(3, segment.problem_index);
+    } else {
+        statement.bind_null(3);
+    }
+    statement.bind(4, segment.problem_name);
+    bind_optional_int(statement, 5, segment.problem_rating);
+    statement.bind(6, nlohmann::json(segment.problem_tags).dump());
+    statement.bind(7, segment.label);
+    statement.bind(8, segment.started_at);
+    bind_optional_int(statement, 9, segment.ended_at);
+    statement.bind(10, segment.source);
+    statement.bind(11, segment.confidence);
+    statement.bind(12, segment.confirmed ? 1 : 0);
+    statement.bind(13, segment.status);
+    statement.step();
+    segment.id = static_cast<int>(sqlite3_last_insert_rowid(impl_->db));
+}
+
+std::vector<SessionSegment> CacheDatabase::load_session_segments(const std::string& session_id) const {
+    std::vector<SessionSegment> segments;
+    Statement statement(
+        impl_->db,
+        "SELECT id, session_id, contest_id, problem_index, problem_name, problem_rating, "
+        "problem_tags, label, started_at, ended_at, source, confidence, confirmed, status "
+        "FROM session_segments WHERE session_id = ? ORDER BY started_at, id;"
+    );
+    statement.bind(1, session_id);
+    while (statement.step()) {
+        SessionSegment segment;
+        segment.id = statement.column_int(0);
+        segment.session_id = statement.column_text(1);
+        if (!statement.column_is_null(2)) {
+            segment.contest_id = statement.column_int(2);
+        }
+        segment.problem_index = statement.column_text(3);
+        segment.problem_name = statement.column_text(4);
+        if (!statement.column_is_null(5)) {
+            segment.problem_rating = statement.column_int(5);
+        }
+        const std::string tags_json = statement.column_text(6);
+        if (!tags_json.empty()) {
+            try {
+                segment.problem_tags = nlohmann::json::parse(tags_json).get<std::vector<std::string>>();
+            } catch (...) {
+                segment.problem_tags.clear();
+            }
+        }
+        segment.label = statement.column_text(7);
+        segment.started_at = statement.column_int64(8);
+        if (!statement.column_is_null(9)) {
+            segment.ended_at = statement.column_int64(9);
+        }
+        segment.source = statement.column_text(10);
+        segment.confidence = statement.column_text(11);
+        segment.confirmed = statement.column_int(12) != 0;
+        segment.status = statement.column_text(13);
+        segments.push_back(std::move(segment));
+    }
+    return segments;
+}
+
+void CacheDatabase::insert_session_file(SessionFile& file) {
+    Statement statement(
+        impl_->db,
+        "INSERT INTO session_files(session_id, segment_id, path, language, first_seen, "
+        "last_seen, initial_hash, final_hash, start_bytes, end_bytes, end_lines, active) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
+    );
+    statement.bind(1, file.session_id);
+    bind_optional_int(statement, 2, file.segment_id);
+    statement.bind(3, file.path);
+    statement.bind(4, file.language);
+    statement.bind(5, file.first_seen);
+    statement.bind(6, file.last_seen);
+    statement.bind(7, file.initial_hash);
+    statement.bind(8, file.final_hash);
+    statement.bind(9, file.start_bytes);
+    statement.bind(10, file.end_bytes);
+    statement.bind(11, file.end_lines);
+    statement.bind(12, file.active ? 1 : 0);
+    statement.step();
+    file.id = static_cast<int>(sqlite3_last_insert_rowid(impl_->db));
+}
+
+void CacheDatabase::update_session_file(const SessionFile& file) {
+    Statement statement(
+        impl_->db,
+        "UPDATE session_files SET segment_id = ?, last_seen = ?, final_hash = ?, end_bytes = ?, "
+        "end_lines = ?, active = ? WHERE id = ?;"
+    );
+    bind_optional_int(statement, 1, file.segment_id);
+    statement.bind(2, file.last_seen);
+    statement.bind(3, file.final_hash);
+    statement.bind(4, file.end_bytes);
+    statement.bind(5, file.end_lines);
+    statement.bind(6, file.active ? 1 : 0);
+    statement.bind(7, file.id);
+    statement.step();
+}
+
+std::vector<SessionFile> CacheDatabase::load_session_files(const std::string& session_id) const {
+    std::vector<SessionFile> files;
+    Statement statement(
+        impl_->db,
+        "SELECT id, session_id, segment_id, path, language, first_seen, last_seen, "
+        "initial_hash, final_hash, start_bytes, end_bytes, end_lines, active "
+        "FROM session_files WHERE session_id = ? ORDER BY id;"
+    );
+    statement.bind(1, session_id);
+    while (statement.step()) {
+        SessionFile file;
+        file.id = statement.column_int(0);
+        file.session_id = statement.column_text(1);
+        if (!statement.column_is_null(2)) {
+            file.segment_id = statement.column_int(2);
+        }
+        file.path = statement.column_text(3);
+        file.language = statement.column_text(4);
+        file.first_seen = statement.column_int64(5);
+        file.last_seen = statement.column_int64(6);
+        file.initial_hash = statement.column_text(7);
+        file.final_hash = statement.column_text(8);
+        file.start_bytes = statement.column_int64(9);
+        file.end_bytes = statement.column_int64(10);
+        file.end_lines = statement.column_int64(11);
+        file.active = statement.column_int(12) != 0;
+        files.push_back(std::move(file));
+    }
+    return files;
+}
+
+void CacheDatabase::insert_session_event(SessionEvent& event) {
+    Statement statement(
+        impl_->db,
+        "INSERT INTO session_events(session_id, segment_id, file_id, file_path, ts, kind, "
+        "added_lines, removed_lines, added_chars, removed_chars, bytes, lines, patch, "
+        "snapshot_id, submission_id, meta) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
+    );
+    statement.bind(1, event.session_id);
+    bind_optional_int(statement, 2, event.segment_id);
+    bind_optional_int(statement, 3, event.file_id);
+    statement.bind(4, event.file_path);
+    statement.bind(5, event.ts);
+    statement.bind(6, session_event_kind_to_string(event.kind));
+    statement.bind(7, event.added_lines);
+    statement.bind(8, event.removed_lines);
+    statement.bind(9, event.added_chars);
+    statement.bind(10, event.removed_chars);
+    statement.bind(11, event.bytes);
+    statement.bind(12, event.lines);
+    statement.bind(13, event.patch);
+    bind_optional_int(statement, 14, event.snapshot_id);
+    bind_optional_int(statement, 15, event.submission_id);
+    statement.bind(16, event.meta);
+    statement.step();
+    event.id = static_cast<int>(sqlite3_last_insert_rowid(impl_->db));
+}
+
+std::vector<SessionEvent> CacheDatabase::load_session_events(const std::string& session_id) const {
+    std::vector<SessionEvent> events;
+    Statement statement(
+        impl_->db,
+        "SELECT id, session_id, segment_id, file_id, file_path, ts, kind, added_lines, "
+        "removed_lines, added_chars, removed_chars, bytes, lines, patch, snapshot_id, "
+        "submission_id, meta FROM session_events WHERE session_id = ? ORDER BY ts, id;"
+    );
+    statement.bind(1, session_id);
+    while (statement.step()) {
+        SessionEvent event;
+        event.id = statement.column_int(0);
+        event.session_id = statement.column_text(1);
+        if (!statement.column_is_null(2)) {
+            event.segment_id = statement.column_int(2);
+        }
+        if (!statement.column_is_null(3)) {
+            event.file_id = statement.column_int(3);
+        }
+        event.file_path = statement.column_text(4);
+        event.ts = statement.column_int64(5);
+        event.kind = parse_session_event_kind(statement.column_text(6)).value_or(SessionEventKind::Change);
+        event.added_lines = statement.column_int(7);
+        event.removed_lines = statement.column_int(8);
+        event.added_chars = statement.column_int(9);
+        event.removed_chars = statement.column_int(10);
+        event.bytes = statement.column_int64(11);
+        event.lines = statement.column_int64(12);
+        event.patch = statement.column_text(13);
+        if (!statement.column_is_null(14)) {
+            event.snapshot_id = statement.column_int(14);
+        }
+        if (!statement.column_is_null(15)) {
+            event.submission_id = statement.column_int(15);
+        }
+        event.meta = statement.column_text(16);
+        events.push_back(std::move(event));
+    }
+    return events;
+}
+
+void CacheDatabase::insert_session_snapshot(SessionSnapshot& snapshot) {
+    Statement statement(
+        impl_->db,
+        "INSERT INTO session_snapshots(session_id, segment_id, file_id, ts, trigger, label, "
+        "hash, size_bytes, lines, content, submission_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
+    );
+    statement.bind(1, snapshot.session_id);
+    bind_optional_int(statement, 2, snapshot.segment_id);
+    bind_optional_int(statement, 3, snapshot.file_id);
+    statement.bind(4, snapshot.ts);
+    statement.bind(5, snapshot_trigger_to_string(snapshot.trigger));
+    statement.bind(6, snapshot.label);
+    statement.bind(7, snapshot.hash);
+    statement.bind(8, snapshot.size_bytes);
+    statement.bind(9, snapshot.lines);
+    if (snapshot.content) {
+        statement.bind_blob(10, *snapshot.content);
+    } else {
+        statement.bind_null(10);
+    }
+    bind_optional_int(statement, 11, snapshot.submission_id);
+    statement.step();
+    snapshot.id = static_cast<int>(sqlite3_last_insert_rowid(impl_->db));
+}
+
+namespace {
+
+SessionSnapshot read_snapshot_row(Statement& statement, bool content_selected) {
+    SessionSnapshot snapshot;
+    snapshot.id = statement.column_int(0);
+    snapshot.session_id = statement.column_text(1);
+    if (!statement.column_is_null(2)) {
+        snapshot.segment_id = statement.column_int(2);
+    }
+    if (!statement.column_is_null(3)) {
+        snapshot.file_id = statement.column_int(3);
+    }
+    snapshot.ts = statement.column_int64(4);
+    snapshot.trigger = parse_snapshot_trigger(statement.column_text(5)).value_or(SnapshotTrigger::Start);
+    snapshot.label = statement.column_text(6);
+    snapshot.hash = statement.column_text(7);
+    snapshot.size_bytes = statement.column_int64(8);
+    snapshot.lines = statement.column_int64(9);
+    if (content_selected) {
+        snapshot.content = statement.column_blob(10);
+    }
+    if (!statement.column_is_null(11)) {
+        snapshot.submission_id = statement.column_int(11);
+    }
+    snapshot.has_content = statement.column_int(12) != 0;
+    return snapshot;
+}
+
+} // namespace
+
+std::vector<SessionSnapshot> CacheDatabase::load_session_snapshots(
+    const std::string& session_id,
+    bool include_content
+) const {
+    std::vector<SessionSnapshot> snapshots;
+    const std::string columns = include_content
+        ? "id, session_id, segment_id, file_id, ts, trigger, label, hash, size_bytes, lines, content, submission_id, content IS NOT NULL"
+        : "id, session_id, segment_id, file_id, ts, trigger, label, hash, size_bytes, lines, NULL, submission_id, content IS NOT NULL";
+    const std::string sql =
+        "SELECT " + columns + " FROM session_snapshots " +
+        "WHERE session_id = ? ORDER BY ts, id;";
+    Statement statement(impl_->db, sql.c_str());
+    statement.bind(1, session_id);
+    while (statement.step()) {
+        snapshots.push_back(read_snapshot_row(statement, include_content));
+    }
+    return snapshots;
+}
+
+std::optional<SessionSnapshot> CacheDatabase::load_latest_session_snapshot(int file_id) const {
+    Statement statement(
+        impl_->db,
+        "SELECT id, session_id, segment_id, file_id, ts, trigger, label, hash, size_bytes, lines, "
+        "NULL, submission_id, content IS NOT NULL FROM session_snapshots WHERE file_id = ? "
+        "ORDER BY ts DESC, id DESC LIMIT 1;"
+    );
+    statement.bind(1, file_id);
+    if (!statement.step()) {
+        return std::nullopt;
+    }
+    return read_snapshot_row(statement, false);
+}
+
+std::size_t CacheDatabase::count_session_snapshots(const std::string& session_id) const {
+    Statement statement(
+        impl_->db,
+        "SELECT COUNT(*) FROM session_snapshots WHERE session_id = ?;"
+    );
+    statement.bind(1, session_id);
+    if (!statement.step()) {
+        return 0;
+    }
+    return static_cast<std::size_t>(statement.column_int64(0));
+}
+
+std::size_t CacheDatabase::count_sessions(const std::string& handle) const {
+    Statement statement(impl_->db, "SELECT COUNT(*) FROM sessions WHERE handle = ?;");
+    statement.bind(1, handle);
+    if (!statement.step()) {
+        return 0;
+    }
+    return static_cast<std::size_t>(statement.column_int64(0));
 }
 
 namespace {

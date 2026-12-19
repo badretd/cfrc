@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(cfrc VERSION 0.1.0 LANGUAGES C CXX)
+project(cfrc VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -87,17 +87,20 @@ add_library(cfrc_core STATIC
     src/domain/preferences.cpp
     src/domain/rating.cpp
     src/domain/recommendation.cpp
+    src/domain/session.cpp
     src/infra/cache.cpp
     src/infra/codeforces.cpp
     src/infra/config.cpp
     src/infra/database.cpp
     src/infra/env.cpp
+    src/infra/file_watcher.cpp
     src/services/data_service.cpp
     src/services/feedback_service.cpp
     src/services/preferences_service.cpp
     src/services/profile_builder.cpp
     src/services/rating_service.cpp
     src/services/recommendation_service.cpp
+    src/services/session_service.cpp
     src/services/sync_service.cpp
 )
 target_include_directories(cfrc_core PUBLIC include)
@@ -122,9 +125,11 @@ add_library(cfrc_ui STATIC
     src/ui/feedback_commands.cpp
     src/ui/format.cpp
     src/ui/preferences_commands.cpp
+    src/ui/session_commands.cpp
     src/ui/tui.cpp
     src/ui/tui_model.cpp
 )
+target_compile_definitions(cfrc_ui PRIVATE CFRC_VERSION="${PROJECT_VERSION}")
 target_link_libraries(cfrc_ui PUBLIC cfrc_core CLI11::CLI11)
 target_link_libraries(cfrc_ui PRIVATE
     ftxui::screen
@@ -151,6 +156,7 @@ add_executable(unit_tests
     tests/feedback_test.cpp
     tests/rating_test.cpp
     tests/recommendation_test.cpp
+    tests/session_test.cpp
     tests/sync_test.cpp
     tests/tui_model_test.cpp
 )

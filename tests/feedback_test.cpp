@@ -152,8 +152,18 @@ TEST_CASE("preferences and config CLI commands update and validate config", "[cl
         REQUIRE(cfrc::run_app(static_cast<int>(argv.size()), argv.data()) == 0);
     }
 
+    {
+        std::vector<std::string> args = {
+            "cfrc", "-c", config_path.string(), "preferences", "set", "hide_tags", "true"
+        };
+        auto argv = make_argv(args);
+        CoutCapture capture;
+        REQUIRE(cfrc::run_app(static_cast<int>(argv.size()), argv.data()) == 0);
+    }
+
     cfrc::Config persisted = cfrc::ConfigManager::load(config_path);
     REQUIRE(persisted.preferences.default_limit == 3);
+    REQUIRE(persisted.preferences.hide_tags);
     REQUIRE(persisted.preferences.target_solve_probability == 0.55);
     REQUIRE(persisted.preferences.include_tags == std::vector<std::string>{"dp", "graphs"});
 
@@ -167,6 +177,7 @@ TEST_CASE("preferences and config CLI commands update and validate config", "[cl
         const auto output = nlohmann::json::parse(capture.stream.str());
         REQUIRE(output["default_limit"] == 3);
         REQUIRE(output["include_tags"] == nlohmann::json::array({"dp", "graphs"}));
+        REQUIRE(output["hide_tags"] == true);
     }
     {
         std::vector<std::string> args = {
@@ -177,6 +188,7 @@ TEST_CASE("preferences and config CLI commands update and validate config", "[cl
         REQUIRE(cfrc::run_app(static_cast<int>(argv.size()), argv.data()) == 0);
         const auto output = nlohmann::json::parse(capture.stream.str());
         REQUIRE(output["preferences"]["default_limit"] == 3);
+        REQUIRE(output["preferences"]["hide_tags"] == true);
         REQUIRE(output["user"]["handle"] == "tourist");
     }
     {

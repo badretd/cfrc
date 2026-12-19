@@ -12,6 +12,8 @@ struct GlobalOptions {
   bool quiet = false;
   bool json = false;
   bool no_color = false;
+  bool hide_tags = false;
+  bool show_tags = false;
   mutable std::string config_path;
 
   /// Lazily resolves and loads the config, caching the result.
@@ -23,6 +25,14 @@ struct GlobalOptions {
       config_loaded_ = true;
     }
     return config_;
+  }
+
+  /// Resolves the effective tag visibility from CLI flags and config.
+  bool hide_problem_tags(const Config& cfg) const {
+    if (show_tags) {
+      return false;
+    }
+    return hide_tags || cfg.preferences.hide_tags;
   }
 
   /// Forces a reload on the next get_config() call.
@@ -41,4 +51,5 @@ void setup_feedback_command(CLI::App& app, const GlobalOptions& global_opts);
 void setup_preferences_command(CLI::App& app, const GlobalOptions& global_opts);
 void setup_config_command(CLI::App& app, const GlobalOptions& global_opts);
 void setup_data_command(CLI::App& app, const GlobalOptions& global_opts);
+void setup_session_command(CLI::App& app, const GlobalOptions& global_opts);
 } // namespace cfrc

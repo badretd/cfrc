@@ -387,4 +387,82 @@ TEST_CASE("recommend command uses cached SQLite data and emits JSON", "[cli][rec
     const auto filtered = nlohmann::json::parse(filtered_output);
     REQUIRE(filtered["recommendations"].size() == 1);
     REQUIRE(filtered["recommendations"][0]["contest_id"] == 2);
+
+    std::string hidden_output;
+    {
+        CoutCapture capture;
+        std::vector<std::string> args = {
+            "cfrc", "-c", config_path.string(), "--json", "--hide-tags",
+            "recommend", "--limit", "2"
+        };
+        std::vector<char*> argv;
+        argv.reserve(args.size());
+        for (auto& arg : args) {
+            argv.push_back(arg.data());
+        }
+        REQUIRE(cfrc::run_app(static_cast<int>(argv.size()), argv.data()) == 0);
+        hidden_output = capture.stream.str();
+    }
+    const auto hidden = nlohmann::json::parse(hidden_output);
+    REQUIRE(hidden["recommendations"].size() == 2);
+    for (const auto& item : hidden["recommendations"]) {
+        REQUIRE_FALSE(item.contains("tags"));
+        const int contest_id = item["contest_id"].get<int>();
+        const std::string index = item["index"].get<std::string>();
+        const auto problem_it = std::find_if(
+            problems.begin(), problems.end(), [&](const cfrc::Problem& problem) {
+                return problem.contest_id == contest_id && problem.index == index;
+            }
+        );
+        REQUIRE(problem_it != problems.end());
+        for (const auto& reason : item["reasons"]) {
+            const std::string reason_text = reason.get<std::string>();
+            for (const auto& tag : problem_it->tags) {
+                REQUIRE(reason_text.find(tag) == std::string::npos);
+            }
+        }
+    }
+
+    cfrc::Config hidden_cfg = cfrc::ConfigManager::load(config_path);
+    hidden_cfg.preferences.hide_tags = true;
+    cfrc::ConfigManager::save(hidden_cfg, config_path);
+
+    std::string config_hidden_output;
+    {
+        CoutCapture capture;
+        std::vector<std::string> args = {
+            "cfrc", "-c", config_path.string(), "--json", "recommend", "--limit", "2"
+        };
+        std::vector<char*> argv;
+        argv.reserve(args.size());
+        for (auto& arg : args) {
+            argv.push_back(arg.data());
+        }
+        REQUIRE(cfrc::run_app(static_cast<int>(argv.size()), argv.data()) == 0);
+        config_hidden_output = capture.stream.str();
+    }
+    const auto config_hidden = nlohmann::json::parse(config_hidden_output);
+    for (const auto& item : config_hidden["recommendations"]) {
+        REQUIRE_FALSE(item.contains("tags"));
+    }
+
+    std::string shown_output;
+    {
+        CoutCapture capture;
+        std::vector<std::string> args = {
+            "cfrc", "-c", config_path.string(), "--json", "--show-tags",
+            "recommend", "--limit", "2"
+        };
+        std::vector<char*> argv;
+        argv.reserve(args.size());
+        for (auto& arg : args) {
+            argv.push_back(arg.data());
+        }
+        REQUIRE(cfrc::run_app(static_cast<int>(argv.size()), argv.data()) == 0);
+        shown_output = capture.stream.str();
+    }
+    const auto shown = nlohmann::json::parse(shown_output);
+    for (const auto& item : shown["recommendations"]) {
+        REQUIRE(item.contains("tags"));
+    }
 }

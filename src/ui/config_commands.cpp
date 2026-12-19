@@ -48,6 +48,7 @@ void setup_config_command(CLI::App& app, const GlobalOptions& global_opts) {
                 {"target_solve_probability", cfg.preferences.target_solve_probability},
                 {"revisit_cooldown_days", cfg.preferences.revisit_cooldown_days},
                 {"allow_recently_attempted", cfg.preferences.allow_recently_attempted},
+                {"hide_tags", cfg.preferences.hide_tags},
                 {"min_rating", cfg.preferences.min_rating
                     ? nlohmann::json(*cfg.preferences.min_rating)
                     : nlohmann::json(nullptr)},
@@ -56,6 +57,27 @@ void setup_config_command(CLI::App& app, const GlobalOptions& global_opts) {
                     : nlohmann::json(nullptr)},
                 {"include_tags", cfg.preferences.include_tags},
                 {"exclude_tags", cfg.preferences.exclude_tags},
+            };
+            output["session"] = {
+                {"poll_interval_ms", cfg.session.poll_interval_ms},
+                {"change_debounce_ms", cfg.session.change_debounce_ms},
+                {"snapshot_on_save", cfg.session.snapshot_on_save},
+                {"snapshot_interval_minutes", cfg.session.snapshot_interval_minutes},
+                {"max_snapshots", cfg.session.max_snapshots},
+                {"max_file_bytes", cfg.session.max_file_bytes},
+                {"max_snapshot_bytes", cfg.session.max_snapshot_bytes},
+                {"idle_threshold_seconds", cfg.session.idle_threshold_seconds},
+                {"idle_auto_stop_minutes", cfg.session.idle_auto_stop_minutes},
+                {"sync_grace_seconds", cfg.session.sync_grace_seconds},
+                {"auto_sync_on_stop", cfg.session.auto_sync_on_stop},
+                {"auto_sync_interval_seconds", cfg.session.auto_sync_interval_seconds},
+                {"store_patches", cfg.session.store_patches},
+                {"default_retention", retention_mode_to_string(cfg.session.default_retention)},
+                {"last_file", cfg.session.last_file},
+                {"max_tracked_files", cfg.session.max_tracked_files},
+                {"freestyle_recursive", cfg.session.freestyle_recursive},
+                {"freestyle_extensions", cfg.session.freestyle_extensions},
+                {"freestyle_auto_confirm", cfg.session.freestyle_auto_confirm},
             };
             std::cout << output.dump(2) << '\n';
         } else {

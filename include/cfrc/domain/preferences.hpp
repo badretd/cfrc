@@ -16,6 +16,7 @@ struct UserPreferences {
     double target_solve_probability = 0.42;
     int revisit_cooldown_days = 7;
     bool allow_recently_attempted = false;
+    bool hide_tags = false;
     std::optional<int> min_rating;
     std::optional<int> max_rating;
     std::vector<std::string> include_tags;

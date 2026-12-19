@@ -680,18 +680,25 @@ Element render_recommendations_screen(
         text("  \xC2\xB7  score " + std::to_string(selected.score).substr(0, 4)) | dim,
     }));
     if (!selected.problem.tags.empty()) {
-        std::string tags;
-        for (std::size_t i = 0; i < selected.problem.tags.size(); ++i) {
-            if (i > 0) {
-                tags += ", ";
+        if (cfg.preferences.hide_tags) {
+            rows.push_back(text("tags hidden") | dim);
+        } else {
+            std::string tags;
+            for (std::size_t i = 0; i < selected.problem.tags.size(); ++i) {
+                if (i > 0) {
+                    tags += ", ";
+                }
+                tags += selected.problem.tags[i];
             }
-            tags += selected.problem.tags[i];
+            rows.push_back(text(tags) | dim);
         }
-        rows.push_back(text(tags) | dim);
     }
-    const std::size_t reason_count = std::min<std::size_t>(3, selected.reasons.size());
+    const auto reasons = cfg.preferences.hide_tags
+        ? ui::redact_tag_reasons(selected.reasons, selected.problem.tags)
+        : selected.reasons;
+    const std::size_t reason_count = std::min<std::size_t>(3, reasons.size());
     for (std::size_t i = 0; i < reason_count; ++i) {
-        rows.push_back(text("- " + selected.reasons[i]) | dim);
+        rows.push_back(text("- " + reasons[i]) | dim);
     }
 
     return vbox(std::move(rows)) | flex;
@@ -700,6 +707,7 @@ Element render_recommendations_screen(
 Element render_problems_screen(
     UiState& state,
     const Snapshot& snapshot,
+    bool hide_tags,
     bool use_color
 ) {
     const int term_width = Terminal::Size().dimx;
@@ -823,14 +831,18 @@ Element render_problems_screen(
         text("  \xC2\xB7  " + status_text) | dim,
     }));
     if (!selected.tags.empty()) {
-        std::string tags;
-        for (std::size_t i = 0; i < selected.tags.size(); ++i) {
-            if (i > 0) {
-                tags += ", ";
+        if (hide_tags) {
+            rows.push_back(text("tags hidden") | dim);
+        } else {
+            std::string tags;
+            for (std::size_t i = 0; i < selected.tags.size(); ++i) {
+                if (i > 0) {
+                    tags += ", ";
+                }
+                tags += selected.tags[i];
             }
-            tags += selected.tags[i];
+            rows.push_back(text(tags) | dim);
         }
-        rows.push_back(text(tags) | dim);
     }
 
     return vbox(std::move(rows)) | flex;
@@ -839,6 +851,7 @@ Element render_problems_screen(
 Element render_submissions_screen(
     UiState& state,
     const Snapshot& snapshot,
+    bool hide_tags,
     bool use_color
 ) {
     const int term_width = Terminal::Size().dimx;
@@ -966,14 +979,18 @@ Element render_submissions_screen(
         text("  \xC2\xB7  " + selected_submission.verdict) | dim,
     }));
     if (selected_problem != nullptr && !selected_problem->tags.empty()) {
-        std::string tags;
-        for (std::size_t i = 0; i < selected_problem->tags.size(); ++i) {
-            if (i > 0) {
-                tags += ", ";
+        if (hide_tags) {
+            rows.push_back(text("tags hidden") | dim);
+        } else {
+            std::string tags;
+            for (std::size_t i = 0; i < selected_problem->tags.size(); ++i) {
+                if (i > 0) {
+                    tags += ", ";
+                }
+                tags += selected_problem->tags[i];
             }
-            tags += selected_problem->tags[i];
+            rows.push_back(text(tags) | dim);
         }
-        rows.push_back(text(tags) | dim);
     }
 
     return vbox(std::move(rows)) | flex;
@@ -1052,6 +1069,7 @@ Element render_help_screen(bool use_color) {
     rows.push_back(text("  Tab / Shift+Tab / \xE2\x86\x90\xE2\x86\x92   switch tab"));
     rows.push_back(text("  1..6                          jump to tab"));
     rows.push_back(text("  r                             refresh rating, data and recommendations"));
+    rows.push_back(text("  t                             show/hide problem tags"));
     rows.push_back(text("  ?                             help"));
     rows.push_back(text("  q / Esc                       quit"));
     rows.push_back(text(" "));
@@ -1156,16 +1174,16 @@ Element render_tui(
     } else if (state.tab == ui::kTuiTabRecommendations) {
         footer_hint =
             "\xE2\x86\x91\xE2\x86\x93 select  \xC2\xB7  o open  \xC2\xB7  s submit  \xC2\xB7  "
-            "k/e/h/i  \xC2\xB7  Tab  \xC2\xB7  r refresh  \xC2\xB7  q quit";
+            "k/e/h/i  \xC2\xB7  t tags  \xC2\xB7  Tab  \xC2\xB7  r refresh  \xC2\xB7  q quit";
     } else if (state.tab == ui::kTuiTabProblems) {
         footer_hint = state.problem_search_active
             ? "type to search  \xC2\xB7  Enter apply  \xC2\xB7  Esc cancel"
             : "\xE2\x86\x91\xE2\x86\x93 select  \xC2\xB7  / search  \xC2\xB7  f filter  \xC2\xB7  "
-              "o open  \xC2\xB7  s submit  \xC2\xB7  Tab  \xC2\xB7  r refresh  \xC2\xB7  q quit";
+              "o open  \xC2\xB7  s submit  \xC2\xB7  t tags  \xC2\xB7  Tab  \xC2\xB7  r refresh  \xC2\xB7  q quit";
     } else if (state.tab == ui::kTuiTabSubmissions) {
         footer_hint =
             "\xE2\x86\x91\xE2\x86\x93 select  \xC2\xB7  f filter  \xC2\xB7  o open  \xC2\xB7  "
-            "s submit  \xC2\xB7  Tab  \xC2\xB7  r refresh  \xC2\xB7  q quit";
+            "s submit  \xC2\xB7  t tags  \xC2\xB7  Tab  \xC2\xB7  r refresh  \xC2\xB7  q quit";
     } else if (state.tab == ui::kTuiTabSettings) {
         footer_hint = state.settings_edit_active
             ? "type value  \xC2\xB7  Enter save  \xC2\xB7  Esc cancel"
@@ -1186,9 +1204,9 @@ Element render_tui(
     } else if (state.tab == ui::kTuiTabRecommendations) {
         content = render_recommendations_screen(state, snapshot, cfg, use_color);
     } else if (state.tab == ui::kTuiTabProblems) {
-        content = render_problems_screen(state, snapshot, use_color);
+        content = render_problems_screen(state, snapshot, cfg.preferences.hide_tags, use_color);
     } else if (state.tab == ui::kTuiTabSubmissions) {
-        content = render_submissions_screen(state, snapshot, use_color);
+        content = render_submissions_screen(state, snapshot, cfg.preferences.hide_tags, use_color);
     } else {
         content = render_settings_screen(state, cfg, handle, config_path, use_color);
     }
@@ -1637,6 +1655,23 @@ void run_tui(const GlobalOptions& global_opts, bool force_refresh) {
         if (event == Event::Character('?')) {
             state.show_help = true;
             clear_status(state, status_timer);
+            return true;
+        }
+        if (event == Event::Character('t') || event == Event::Character('T')) {
+            Config updated = cfg;
+            updated.preferences.hide_tags = !cfg.preferences.hide_tags;
+            try {
+                ConfigManager::save(updated, global_opts.config_path);
+                cfg = updated;
+                global_opts.reset_config();
+                set_transient_status(
+                    state,
+                    status_timer,
+                    cfg.preferences.hide_tags ? "Problem tags hidden" : "Problem tags shown"
+                );
+            } catch (const std::exception& err) {
+                set_transient_status(state, status_timer, std::string("Tags toggle failed: ") + err.what());
+            }
             return true;
         }
         if (event == Event::Character('q') || event == Event::Escape) {

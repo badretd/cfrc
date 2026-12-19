@@ -8,6 +8,10 @@
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <spdlog/spdlog.h>
 
+#ifndef CFRC_VERSION
+#define CFRC_VERSION "0.2.0"
+#endif
+
 namespace cfrc {
 
 namespace {
@@ -29,7 +33,7 @@ void configure_logging(bool verbose, bool quiet) {
 
 int run_app(int argc, char** argv) {
     CLI::App app{"Codeforces recommendations CLI", "cfrc"};
-    app.set_version_flag("-V,--version", "0.1.0");
+    app.set_version_flag("-V,--version", CFRC_VERSION);
     app.require_subcommand(1);
 
     GlobalOptions global_opts;
@@ -37,6 +41,8 @@ int run_app(int argc, char** argv) {
     app.add_flag("-q,--quiet", global_opts.quiet, "Suppress non-error logs");
     app.add_flag("--json", global_opts.json, "Emit machine-readable JSON");
     app.add_flag("--no-color", global_opts.no_color, "Disable ANSI colors");
+    app.add_flag("--hide-tags", global_opts.hide_tags, "Hide problem tags in output");
+    app.add_flag("--show-tags", global_opts.show_tags, "Show problem tags even when hidden in config");
     app.add_option("-c,--config", global_opts.config_path, "Config file path")->type_name("FILE");
 
     app.parse_complete_callback([&global_opts]() {
@@ -60,6 +66,7 @@ int run_app(int argc, char** argv) {
     setup_preferences_command(app, global_opts);
     setup_config_command(app, global_opts);
     setup_data_command(app, global_opts);
+    setup_session_command(app, global_opts);
     setup_tui_command(app, global_opts);
 
     CLI11_PARSE(app, argc, argv);

@@ -207,7 +207,7 @@ void warn_unknown_keys(
 Config load_from_table(const toml::table& root, const fs::path& path) {
     Config cfg;
 
-    warn_unknown_keys(root, {"api", "user", "timezone", "preferences"}, "");
+    warn_unknown_keys(root, {"api", "user", "timezone", "preferences", "session"}, "");
 
     if (const auto* api = optional_table(root, "api", path)) {
         warn_unknown_keys(*api, {"url", "timeout_seconds", "retries"}, "api.");
@@ -267,6 +267,7 @@ Config load_from_table(const toml::table& root, const fs::path& path) {
                 "target_solve_probability",
                 "revisit_cooldown_days",
                 "allow_recently_attempted",
+                "hide_tags",
                 "min_rating",
                 "max_rating",
                 "include_tags",
@@ -299,6 +300,13 @@ Config load_from_table(const toml::table& root, const fs::path& path) {
                 path)) {
             cfg.preferences.allow_recently_attempted = *value;
         }
+        if (auto value = get_boolean(
+                *preferences,
+                "hide_tags",
+                "preferences.hide_tags",
+                path)) {
+            cfg.preferences.hide_tags = *value;
+        }
         if (auto value = get_integer(*preferences, "min_rating", "preferences.min_rating", path)) {
             cfg.preferences.min_rating = to_int_domain(*value, "preferences.min_rating", path);
         }
@@ -330,6 +338,104 @@ Config load_from_table(const toml::table& root, const fs::path& path) {
                     cfg.preferences.exclude_tags.push_back(std::move(normalized));
                 }
             }
+        }
+    }
+
+    if (const auto* session = optional_table(root, "session", path)) {
+        warn_unknown_keys(
+            *session,
+            {
+                "poll_interval_ms",
+                "change_debounce_ms",
+                "snapshot_on_save",
+                "snapshot_interval_minutes",
+                "max_snapshots",
+                "max_file_bytes",
+                "max_snapshot_bytes",
+                "idle_threshold_seconds",
+                "idle_auto_stop_minutes",
+                "sync_grace_seconds",
+                "auto_sync_on_stop",
+                "auto_sync_interval_seconds",
+                "store_patches",
+                "default_retention",
+                "last_file",
+                "max_tracked_files",
+                "freestyle_recursive",
+                "freestyle_extensions",
+                "freestyle_auto_confirm",
+            },
+            "session."
+        );
+        if (auto value = get_integer(*session, "poll_interval_ms", "session.poll_interval_ms", path)) {
+            cfg.session.poll_interval_ms = to_int_domain(*value, "session.poll_interval_ms", path);
+        }
+        if (auto value = get_integer(*session, "change_debounce_ms", "session.change_debounce_ms", path)) {
+            cfg.session.change_debounce_ms = to_int_domain(*value, "session.change_debounce_ms", path);
+        }
+        if (auto value = get_boolean(*session, "snapshot_on_save", "session.snapshot_on_save", path)) {
+            cfg.session.snapshot_on_save = *value;
+        }
+        if (auto value = get_integer(*session, "snapshot_interval_minutes", "session.snapshot_interval_minutes", path)) {
+            cfg.session.snapshot_interval_minutes = to_int_domain(*value, "session.snapshot_interval_minutes", path);
+        }
+        if (auto value = get_integer(*session, "max_snapshots", "session.max_snapshots", path)) {
+            cfg.session.max_snapshots = to_int_domain(*value, "session.max_snapshots", path);
+        }
+        if (auto value = get_integer(*session, "max_file_bytes", "session.max_file_bytes", path)) {
+            cfg.session.max_file_bytes = *value;
+        }
+        if (auto value = get_integer(*session, "max_snapshot_bytes", "session.max_snapshot_bytes", path)) {
+            cfg.session.max_snapshot_bytes = *value;
+        }
+        if (auto value = get_integer(*session, "idle_threshold_seconds", "session.idle_threshold_seconds", path)) {
+            cfg.session.idle_threshold_seconds = to_int_domain(*value, "session.idle_threshold_seconds", path);
+        }
+        if (auto value = get_integer(*session, "idle_auto_stop_minutes", "session.idle_auto_stop_minutes", path)) {
+            cfg.session.idle_auto_stop_minutes = to_int_domain(*value, "session.idle_auto_stop_minutes", path);
+        }
+        if (auto value = get_integer(*session, "sync_grace_seconds", "session.sync_grace_seconds", path)) {
+            cfg.session.sync_grace_seconds = to_int_domain(*value, "session.sync_grace_seconds", path);
+        }
+        if (auto value = get_boolean(*session, "auto_sync_on_stop", "session.auto_sync_on_stop", path)) {
+            cfg.session.auto_sync_on_stop = *value;
+        }
+        if (auto value = get_integer(*session, "auto_sync_interval_seconds", "session.auto_sync_interval_seconds", path)) {
+            cfg.session.auto_sync_interval_seconds = to_int_domain(*value, "session.auto_sync_interval_seconds", path);
+        }
+        if (auto value = get_boolean(*session, "store_patches", "session.store_patches", path)) {
+            cfg.session.store_patches = *value;
+        }
+        if (auto value = get_string(*session, "default_retention", "session.default_retention", path)) {
+            const auto parsed = parse_retention_mode(*value);
+            if (!parsed) {
+                throw ConfigError(
+                    "Config " + path.string() + ": session.default_retention must be one of "
+                    "all, submissions, activity, delete"
+                );
+            }
+            cfg.session.default_retention = *parsed;
+        }
+        if (auto value = get_string(*session, "last_file", "session.last_file", path)) {
+            cfg.session.last_file = *value;
+        }
+        if (auto value = get_integer(*session, "max_tracked_files", "session.max_tracked_files", path)) {
+            cfg.session.max_tracked_files = to_int_domain(*value, "session.max_tracked_files", path);
+        }
+        if (auto value = get_boolean(*session, "freestyle_recursive", "session.freestyle_recursive", path)) {
+            cfg.session.freestyle_recursive = *value;
+        }
+        if (auto values = get_string_array(*session, "freestyle_extensions", "session.freestyle_extensions", path)) {
+            cfg.session.freestyle_extensions.clear();
+            for (auto& ext : *values) {
+                auto normalized = normalize_tag(std::move(ext));
+                if (!normalized.empty()) {
+                    cfg.session.freestyle_extensions.push_back(std::move(normalized));
+                }
+            }
+        }
+        if (auto value = get_string(*session, "freestyle_auto_confirm", "session.freestyle_auto_confirm", path)) {
+            cfg.session.freestyle_auto_confirm = normalize_tag(*value);
         }
     }
 
@@ -517,6 +623,60 @@ void ConfigManager::validate(const Config& cfg) {
     for (const auto& tag : cfg.preferences.exclude_tags) {
         require(!tag.empty(), "preferences.exclude_tags must not contain empty tags");
     }
+    require(
+        cfg.session.poll_interval_ms >= 10 && cfg.session.poll_interval_ms <= 60000,
+        "session.poll_interval_ms must be between 10 and 60000"
+    );
+    require(
+        cfg.session.change_debounce_ms >= 0 && cfg.session.change_debounce_ms <= 5000,
+        "session.change_debounce_ms must be between 0 and 5000"
+    );
+    require(
+        cfg.session.snapshot_interval_minutes >= 0 &&
+            cfg.session.snapshot_interval_minutes <= 1440,
+        "session.snapshot_interval_minutes must be between 0 and 1440"
+    );
+    require(
+        cfg.session.max_snapshots >= 1 && cfg.session.max_snapshots <= 10000,
+        "session.max_snapshots must be between 1 and 10000"
+    );
+    require(
+        cfg.session.max_file_bytes >= 1024 &&
+            cfg.session.max_file_bytes <= 100LL * 1024 * 1024,
+        "session.max_file_bytes must be between 1024 and 104857600"
+    );
+    require(
+        cfg.session.max_snapshot_bytes >= 1024 &&
+            cfg.session.max_snapshot_bytes <= 100LL * 1024 * 1024,
+        "session.max_snapshot_bytes must be between 1024 and 104857600"
+    );
+    require(
+        cfg.session.idle_threshold_seconds >= 1 &&
+            cfg.session.idle_threshold_seconds <= 86400,
+        "session.idle_threshold_seconds must be between 1 and 86400"
+    );
+    require(
+        cfg.session.idle_auto_stop_minutes >= 0 && cfg.session.idle_auto_stop_minutes <= 1440,
+        "session.idle_auto_stop_minutes must be between 0 and 1440"
+    );
+    require(
+        cfg.session.sync_grace_seconds >= 0 && cfg.session.sync_grace_seconds <= 86400,
+        "session.sync_grace_seconds must be between 0 and 86400"
+    );
+    require(
+        cfg.session.auto_sync_interval_seconds >= 0 &&
+            cfg.session.auto_sync_interval_seconds <= 86400,
+        "session.auto_sync_interval_seconds must be between 0 and 86400"
+    );
+    require(
+        cfg.session.max_tracked_files >= 1 && cfg.session.max_tracked_files <= 10000,
+        "session.max_tracked_files must be between 1 and 10000"
+    );
+    require(
+        cfg.session.freestyle_auto_confirm == "high" ||
+            cfg.session.freestyle_auto_confirm == "none",
+        "session.freestyle_auto_confirm must be 'high' or 'none'"
+    );
 }
 
 std::string ConfigManager::to_toml(const Config& cfg) {
@@ -557,6 +717,10 @@ std::string ConfigManager::to_toml(const Config& cfg) {
         "allow_recently_attempted",
         cfg.preferences.allow_recently_attempted
     );
+    preferences_table.insert(
+        "hide_tags",
+        cfg.preferences.hide_tags
+    );
     if (cfg.preferences.min_rating) {
         preferences_table.insert(
             "min_rating",
@@ -584,6 +748,52 @@ std::string ConfigManager::to_toml(const Config& cfg) {
         preferences_table.insert("exclude_tags", std::move(exclude));
     }
     root.insert("preferences", std::move(preferences_table));
+
+    toml::table session_table;
+    session_table.insert("poll_interval_ms", static_cast<int64_t>(cfg.session.poll_interval_ms));
+    session_table.insert("change_debounce_ms", static_cast<int64_t>(cfg.session.change_debounce_ms));
+    session_table.insert("snapshot_on_save", cfg.session.snapshot_on_save);
+    session_table.insert(
+        "snapshot_interval_minutes",
+        static_cast<int64_t>(cfg.session.snapshot_interval_minutes)
+    );
+    session_table.insert("max_snapshots", static_cast<int64_t>(cfg.session.max_snapshots));
+    session_table.insert("max_file_bytes", cfg.session.max_file_bytes);
+    session_table.insert("max_snapshot_bytes", cfg.session.max_snapshot_bytes);
+    session_table.insert(
+        "idle_threshold_seconds",
+        static_cast<int64_t>(cfg.session.idle_threshold_seconds)
+    );
+    session_table.insert(
+        "idle_auto_stop_minutes",
+        static_cast<int64_t>(cfg.session.idle_auto_stop_minutes)
+    );
+    session_table.insert(
+        "sync_grace_seconds",
+        static_cast<int64_t>(cfg.session.sync_grace_seconds)
+    );
+    session_table.insert("auto_sync_on_stop", cfg.session.auto_sync_on_stop);
+    session_table.insert(
+        "auto_sync_interval_seconds",
+        static_cast<int64_t>(cfg.session.auto_sync_interval_seconds)
+    );
+    session_table.insert("store_patches", cfg.session.store_patches);
+    session_table.insert("default_retention", retention_mode_to_string(cfg.session.default_retention));
+    session_table.insert("last_file", cfg.session.last_file);
+    session_table.insert(
+        "max_tracked_files",
+        static_cast<int64_t>(cfg.session.max_tracked_files)
+    );
+    session_table.insert("freestyle_recursive", cfg.session.freestyle_recursive);
+    {
+        toml::array extensions;
+        for (const auto& ext : cfg.session.freestyle_extensions) {
+            extensions.push_back(ext);
+        }
+        session_table.insert("freestyle_extensions", std::move(extensions));
+    }
+    session_table.insert("freestyle_auto_confirm", cfg.session.freestyle_auto_confirm);
+    root.insert("session", std::move(session_table));
 
     std::ostringstream out;
     out << "# cfrc configuration file\n\n" << root;

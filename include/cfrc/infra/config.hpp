@@ -3,11 +3,13 @@
 #pragma once
 
 #include "cfrc/domain/preferences.hpp"
+#include "cfrc/domain/session.hpp"
 
 #include <filesystem>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace cfrc {
 
@@ -18,6 +20,32 @@ public:
 
 /// Detects the IANA timezone name from the system clock/timezone database.
 std::string detect_system_timezone();
+
+struct SessionConfig {
+    int poll_interval_ms = 500;
+    int change_debounce_ms = 300;
+    bool snapshot_on_save = true;
+    int snapshot_interval_minutes = 5;
+    int max_snapshots = 100;
+    std::int64_t max_file_bytes = 2 * 1024 * 1024;
+    std::int64_t max_snapshot_bytes = 1024 * 1024;
+    int idle_threshold_seconds = 120;
+    int idle_auto_stop_minutes = 0;
+    int sync_grace_seconds = 120;
+    bool auto_sync_on_stop = true;
+    int auto_sync_interval_seconds = 0;
+    bool store_patches = true;
+    RetentionMode default_retention = RetentionMode::All;
+    std::string last_file;
+    int max_tracked_files = 200;
+    bool freestyle_recursive = false;
+    std::vector<std::string> freestyle_extensions = {
+        "cpp", "cc", "cxx", "c", "h", "hpp", "py", "rs", "java", "go", "kt"
+    };
+    std::string freestyle_auto_confirm = "high";
+
+    bool operator==(const SessionConfig&) const = default;
+};
 
 struct Config {
     // [api]
@@ -32,6 +60,9 @@ struct Config {
 
     // [preferences]
     UserPreferences preferences;
+
+    // [session]
+    SessionConfig session;
 
     bool operator==(const Config&) const = default;
 };

@@ -450,6 +450,7 @@ void setup_recommend_command(CLI::App& app, const GlobalOptions& global_opts) {
     request.explain = opts->explain;
 
     const auto result = generate_recommendations(cfg, handle, request);
+    const bool hide_tags = global_opts.hide_problem_tags(cfg);
 
     if (global_opts.json) {
       nlohmann::json output;
@@ -469,7 +470,9 @@ void setup_recommend_command(CLI::App& app, const GlobalOptions& global_opts) {
         item["index"] = rec.problem.index;
         item["name"] = rec.problem.name;
         item["rating"] = rec.problem.rating ? nlohmann::json(*rec.problem.rating) : nlohmann::json(nullptr);
-        item["tags"] = rec.problem.tags;
+        if (!hide_tags) {
+          item["tags"] = rec.problem.tags;
+        }
         item["solved_count"] = rec.problem.solved_count;
         item["url"] = "https://codeforces.com/problemset/problem/" +
           std::to_string(rec.problem.contest_id) + "/" + rec.problem.index;
@@ -485,7 +488,9 @@ void setup_recommend_command(CLI::App& app, const GlobalOptions& global_opts) {
           {"fatigue_penalty", rec.breakdown.fatigue_penalty},
           {"diversity_penalty", rec.breakdown.diversity_penalty},
         };
-        item["reasons"] = rec.reasons;
+        item["reasons"] = hide_tags
+          ? ui::redact_tag_reasons(rec.reasons, rec.problem.tags)
+          : rec.reasons;
         output["recommendations"].push_back(std::move(item));
       }
       std::cout << output.dump(2) << '\n';
@@ -510,14 +515,20 @@ void setup_recommend_command(CLI::App& app, const GlobalOptions& global_opts) {
                 << colorize(problem_id, kAnsiBold, use_color) << "  "
                 << rec.problem.name << "  "
                 << colorize("[" + rating + "]", kAnsiDim, use_color) << '\n';
-      std::cout << "    " << rec.problem.tags.size() << " tags";
-      if (!rec.problem.tags.empty()) {
-        std::cout << ": ";
-        for (std::size_t t = 0; t < rec.problem.tags.size(); ++t) {
-          if (t > 0) {
-            std::cout << ", ";
+      if (hide_tags) {
+        if (!rec.problem.tags.empty()) {
+          std::cout << "    tags hidden";
+        }
+      } else {
+        std::cout << "    " << rec.problem.tags.size() << " tags";
+        if (!rec.problem.tags.empty()) {
+          std::cout << ": ";
+          for (std::size_t t = 0; t < rec.problem.tags.size(); ++t) {
+            if (t > 0) {
+              std::cout << ", ";
+            }
+            std::cout << rec.problem.tags[t];
           }
-          std::cout << rec.problem.tags[t];
         }
       }
       std::cout << "  \xC2\xB7  solve "
@@ -526,7 +537,10 @@ void setup_recommend_command(CLI::App& app, const GlobalOptions& global_opts) {
       std::cout << "    https://codeforces.com/problemset/problem/"
                 << rec.problem.contest_id << "/" << rec.problem.index << '\n';
       if (opts->explain) {
-        for (const auto& reason : rec.reasons) {
+        const auto reasons = hide_tags
+          ? ui::redact_tag_reasons(rec.reasons, rec.problem.tags)
+          : rec.reasons;
+        for (const auto& reason : reasons) {
           std::cout << "    - " << reason << '\n';
         }
       }

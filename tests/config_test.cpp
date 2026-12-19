@@ -38,10 +38,30 @@ TEST_CASE("Config roundtrip saves and loads all fields", "[config]") {
     original.preferences.target_solve_probability = 0.5;
     original.preferences.revisit_cooldown_days = 3;
     original.preferences.allow_recently_attempted = true;
+    original.preferences.hide_tags = true;
     original.preferences.min_rating = 1200;
     original.preferences.max_rating = 2200;
     original.preferences.include_tags = {"dp", "graphs"};
     original.preferences.exclude_tags = {"geometry"};
+    original.session.poll_interval_ms = 250;
+    original.session.change_debounce_ms = 100;
+    original.session.snapshot_on_save = false;
+    original.session.snapshot_interval_minutes = 10;
+    original.session.max_snapshots = 42;
+    original.session.max_file_bytes = 4096;
+    original.session.max_snapshot_bytes = 2048;
+    original.session.idle_threshold_seconds = 300;
+    original.session.idle_auto_stop_minutes = 15;
+    original.session.sync_grace_seconds = 90;
+    original.session.auto_sync_on_stop = false;
+    original.session.auto_sync_interval_seconds = 60;
+    original.session.store_patches = false;
+    original.session.default_retention = cfrc::RetentionMode::Submissions;
+    original.session.last_file = "main.cpp";
+    original.session.max_tracked_files = 12;
+    original.session.freestyle_recursive = true;
+    original.session.freestyle_extensions = {"cpp", "py"};
+    original.session.freestyle_auto_confirm = "none";
 
     const auto path = dir.path / "nested" / "cfrc" / "config.toml";
     cfrc::ConfigManager::save(original, path);
@@ -61,6 +81,9 @@ TEST_CASE("Config roundtrip saves and loads all fields", "[config]") {
     REQUIRE(serialized.find("api_url") == std::string::npos);
     REQUIRE(serialized.find("default_limit") != std::string::npos);
     REQUIRE(serialized.find("include_tags") != std::string::npos);
+    REQUIRE(serialized.find("hide_tags") != std::string::npos);
+    REQUIRE(serialized.find("[session]") != std::string::npos);
+    REQUIRE(serialized.find("default_retention") != std::string::npos);
     REQUIRE(serialized.find("tourist") != std::string::npos);
     REQUIRE(serialized.find("3408") != std::string::npos);
 }
@@ -157,6 +180,18 @@ TEST_CASE("Invalid TOML and invalid values throw ConfigError", "[config]") {
         cfg = cfrc::Config{};
         cfg.preferences.min_rating = 2000;
         cfg.preferences.max_rating = 1000;
+        REQUIRE_THROWS_AS(cfrc::ConfigManager::validate(cfg), cfrc::ConfigError);
+
+        cfg = cfrc::Config{};
+        cfg.session.poll_interval_ms = 0;
+        REQUIRE_THROWS_AS(cfrc::ConfigManager::validate(cfg), cfrc::ConfigError);
+
+        cfg = cfrc::Config{};
+        cfg.session.max_snapshots = 0;
+        REQUIRE_THROWS_AS(cfrc::ConfigManager::validate(cfg), cfrc::ConfigError);
+
+        cfg = cfrc::Config{};
+        cfg.session.freestyle_auto_confirm = "always";
         REQUIRE_THROWS_AS(cfrc::ConfigManager::validate(cfg), cfrc::ConfigError);
     }
 }

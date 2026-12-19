@@ -6,7 +6,8 @@
 
 - Codeforces handle initialization with rating and timezone detection
 - Rating history graph and contest table
-- SQLite cache for problems, tags, submissions, feedback, and recommendation history
+- SQLite cache for problems, tags, submissions, feedback, recommendation history, and sessions
+- Session mode (Phase 1): watch a solution file, record edits, and keep snapshots
 - Personalized problem recommendations:
   - topic skill estimation
   - difficulty learning zone
@@ -80,6 +81,7 @@ cfrc recommend -n 10 --explain
 cfrc recommend --min-rating 1200 --max-rating 1800
 cfrc recommend --tags dp,graphs
 cfrc recommend --exclude-tags geometry
+cfrc --hide-tags recommend
 cfrc --json recommend
 
 # Feedback
@@ -96,12 +98,21 @@ cfrc preferences show
 cfrc preferences set default_limit 15
 cfrc preferences set target_solve_probability 0.45
 cfrc preferences set include_tags "dp, graphs"
+cfrc preferences set hide_tags true
 cfrc preferences reset
 
 # Config
 cfrc config path
 cfrc config show
 cfrc config validate
+
+# Sessions (foreground watcher; stop with Ctrl+C or `cfrc session stop`)
+cfrc session start 1873E --file ./main.cpp
+cfrc session status
+cfrc session snapshot
+cfrc session stop
+cfrc session list
+cfrc session status --id <session-id>
 
 # Data management
 cfrc data status
@@ -124,6 +135,7 @@ cfrc tui --refresh
 | `1`..`6` | Jump to tab |
 | `↑` `↓` | Select rows |
 | `r` | Refresh rating, data, recommendations, and catalog |
+| `t` | Show/hide problem tags (persisted to config) |
 | `?` | Help overlay |
 | `o` / `s` | Open problem / submit page in browser |
 | `k` / `e` / `h` / `i` | Recommendations: skip / too easy / too hard / interested |
@@ -154,11 +166,20 @@ handle = "tourist"
 timezone = "Europe/London"
 rating = 3408
 
+[session]
+poll_interval_ms = 500
+snapshot_on_save = true
+snapshot_interval_minutes = 5
+max_snapshots = 100
+idle_threshold_seconds = 120
+default_retention = "all"
+
 [preferences]
 default_limit = 10
 target_solve_probability = 0.42
 revisit_cooldown_days = 7
 allow_recently_attempted = false
+hide_tags = false
 include_tags = []
 exclude_tags = []
 ```
@@ -171,6 +192,7 @@ Cached data lives in the cache directory (`$XDG_CACHE_HOME/cfrc`, `~/.cache/cfrc
 ## Documentation
 
 - [Recommendation algorithm](docs/recommendation-algorithm.md)
+- [Session mode](docs/session-mode.md)
 
 ## License
 

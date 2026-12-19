@@ -4,6 +4,7 @@
 
 #include "cfrc/domain/data.hpp"
 #include "cfrc/ui/browser.hpp"
+#include "cfrc/ui/format.hpp"
 #include "cfrc/ui/tui_model.hpp"
 
 #include <unordered_map>
@@ -100,4 +101,29 @@ TEST_CASE("Problem URLs are generated correctly", "[tui]") {
         cfrc::ui::submit_url(problem) ==
         "https://codeforces.com/contest/1873/submit/E"
     );
+}
+
+TEST_CASE("Tag reasons are redacted when tags are hidden", "[tui][format]") {
+    const std::vector<std::string> reasons = {
+        "difficulty fits learning zone (predicted solve probability ~42%)",
+        "targets weak topic: binary search (estimated skill 1400)",
+        "unexplored topic: dp",
+        "adds variety in: graphs (2 attempts)",
+        "matches your interest: dp",
+    };
+    const auto redacted = cfrc::ui::redact_tag_reasons(reasons, {"binary search", "dp", "graphs"});
+    REQUIRE(redacted.size() == reasons.size());
+    REQUIRE(redacted[0] == reasons[0]);
+    REQUIRE(redacted[1] == "targets weak topic (estimated skill 1400)");
+    REQUIRE(redacted[2] == "unexplored topic");
+    REQUIRE(redacted[3] == "adds variety (2 attempts)");
+    REQUIRE(redacted[4] == "matches your interest");
+
+    std::string joined;
+    for (const auto& reason : redacted) {
+        joined += reason + "\n";
+    }
+    REQUIRE(joined.find("binary search") == std::string::npos);
+    REQUIRE(joined.find("dp") == std::string::npos);
+    REQUIRE(joined.find("graphs") == std::string::npos);
 }

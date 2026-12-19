@@ -5,6 +5,7 @@
 #include "cfrc/domain/data.hpp"
 #include "cfrc/domain/feedback.hpp"
 #include "cfrc/domain/recommendation.hpp"
+#include "cfrc/domain/session.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -112,6 +113,43 @@ public:
 
     /// Deletes all cached problems, submissions, feedback and history.
     void clear_all_cache();
+
+
+    // ---- Session mode ----
+
+    void insert_session(const Session& session);
+    void update_session_status(const std::string& id, SessionStatus status);
+    void update_session_watcher(const std::string& id, std::int64_t watcher_pid, std::int64_t heartbeat_at);
+    void update_session_retention(const std::string& id, RetentionMode retention);
+    void finalize_session(
+        const std::string& id,
+        SessionStatus status,
+        std::int64_t ended_at,
+        std::int64_t active_seconds,
+        std::int64_t idle_seconds
+    );
+    std::optional<Session> load_session(const std::string& id) const;
+    std::optional<Session> find_active_session(const std::string& handle) const;
+    std::vector<Session> list_sessions(const std::string& handle, std::size_t limit = 50) const;
+
+    void insert_session_segment(SessionSegment& segment);
+    std::vector<SessionSegment> load_session_segments(const std::string& session_id) const;
+
+    void insert_session_file(SessionFile& file);
+    void update_session_file(const SessionFile& file);
+    std::vector<SessionFile> load_session_files(const std::string& session_id) const;
+
+    void insert_session_event(SessionEvent& event);
+    std::vector<SessionEvent> load_session_events(const std::string& session_id) const;
+
+    void insert_session_snapshot(SessionSnapshot& snapshot);
+    std::vector<SessionSnapshot> load_session_snapshots(
+        const std::string& session_id,
+        bool include_content = false
+    ) const;
+    std::optional<SessionSnapshot> load_latest_session_snapshot(int file_id) const;
+    std::size_t count_session_snapshots(const std::string& session_id) const;
+    std::size_t count_sessions(const std::string& handle) const;
 
     std::size_t count_problems() const;
     std::size_t count_submissions(const std::string& handle) const;

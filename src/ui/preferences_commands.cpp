@@ -34,6 +34,7 @@ void print_preferences(const UserPreferences& prefs, bool json) {
         output["target_solve_probability"] = prefs.target_solve_probability;
         output["revisit_cooldown_days"] = prefs.revisit_cooldown_days;
         output["allow_recently_attempted"] = prefs.allow_recently_attempted;
+        output["hide_tags"] = prefs.hide_tags;
         output["min_rating"] = prefs.min_rating ? nlohmann::json(*prefs.min_rating) : nlohmann::json(nullptr);
         output["max_rating"] = prefs.max_rating ? nlohmann::json(*prefs.max_rating) : nlohmann::json(nullptr);
         output["include_tags"] = prefs.include_tags;
@@ -47,6 +48,7 @@ void print_preferences(const UserPreferences& prefs, bool json) {
     std::cout << "revisit_cooldown_days = " << prefs.revisit_cooldown_days << '\n';
     std::cout << "allow_recently_attempted = "
               << (prefs.allow_recently_attempted ? "true" : "false") << '\n';
+    std::cout << "hide_tags = " << (prefs.hide_tags ? "true" : "false") << '\n';
     std::cout << "min_rating = "
               << (prefs.min_rating ? std::to_string(*prefs.min_rating) : "unset") << '\n';
     std::cout << "max_rating = "
