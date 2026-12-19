@@ -3,6 +3,7 @@
 #pragma once
 
 #include "cfrc/domain/data.hpp"
+#include "cfrc/domain/session.hpp"
 
 #include <cstddef>
 #include <string>
@@ -17,8 +18,9 @@ constexpr int kTuiTabRating = 1;
 constexpr int kTuiTabRecommendations = 2;
 constexpr int kTuiTabProblems = 3;
 constexpr int kTuiTabSubmissions = 4;
-constexpr int kTuiTabSettings = 5;
-constexpr int kTuiTabCount = 6;
+constexpr int kTuiTabSession = 5;
+constexpr int kTuiTabSettings = 6;
+constexpr int kTuiTabCount = 7;
 
 struct TuiListState {
     int selected = 0;
@@ -86,6 +88,13 @@ struct TopicStat {
 std::vector<TopicStat> compute_topic_stats(
     const std::vector<Submission>& submissions,
     const std::vector<Problem>& problems
+);
+
+/// Returns the index of the previous snapshot for the same file before `index`,
+/// or -1 when there is none. Used by the session snapshot diff viewer.
+int previous_snapshot_for_file(
+    const std::vector<SessionSnapshot>& snapshots,
+    int index
 );
 
 } // namespace cfrc::ui

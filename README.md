@@ -145,17 +145,24 @@ cfrc tui --refresh
 | Key | Action |
 | --- | --- |
 | `Tab` / `Shift+Tab` / `←` `→` | Switch tabs |
-| `1`..`6` | Jump to tab |
+| `1`..`7` | Jump to tab |
 | `↑` `↓` | Select rows |
-| `r` | Refresh rating, data, recommendations, and catalog |
+| `r` | Refresh rating, data, recommendations, catalog, and session links |
 | `t` | Show/hide problem tags (persisted to config) |
 | `?` | Help overlay |
 | `o` / `s` | Open problem / submit page in browser |
 | `k` / `e` / `h` / `i` | Recommendations: skip / too easy / too hard / interested |
 | `/` | Problems: search by name, ID, or tag |
 | `f` | Problems/Submissions: cycle filter |
+| `g` | Problems/Recommendations: start a tracked session for the selected problem |
+| `x` | Session: stop active session and choose retention mode |
+| `v` / `Enter` | Session: review selected history session or view selected snapshot |
+| `d` | Session: diff selected snapshot against the previous snapshot of that file |
+| `m` / `D` | Session: change saved retention mode / delete session (with confirmation) |
+| `[` `]` | Snapshot viewer: previous/next snapshot |
+| `Esc` | Close viewer / leave review / cancel edit |
 | `e` / `Enter` | Settings: edit selected preference |
-| `q` / `Esc` | Quit / cancel edit |
+| `q` | Quit |
 
 ## Configuration
 

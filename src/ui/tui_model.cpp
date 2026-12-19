@@ -271,4 +271,20 @@ std::vector<TopicStat> compute_topic_stats(
     return result;
 }
 
+int previous_snapshot_for_file(
+    const std::vector<SessionSnapshot>& snapshots,
+    int index
+) {
+    if (index <= 0 || index >= static_cast<int>(snapshots.size())) {
+        return -1;
+    }
+    const auto& target = snapshots[static_cast<std::size_t>(index)];
+    for (int i = index - 1; i >= 0; --i) {
+        if (snapshots[static_cast<std::size_t>(i)].file_id == target.file_id) {
+            return i;
+        }
+    }
+    return -1;
+}
+
 } // namespace cfrc::ui

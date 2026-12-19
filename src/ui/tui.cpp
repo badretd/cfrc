@@ -12,10 +12,12 @@
 #include "cfrc/services/preferences_service.hpp"
 #include "cfrc/services/rating_service.hpp"
 #include "cfrc/services/recommendation_service.hpp"
+#include "cfrc/services/session_service.hpp"
 #include "cfrc/services/sync_service.hpp"
 #include "cfrc/ui/browser.hpp"
 #include "cfrc/ui/chart.hpp"
 #include "cfrc/ui/format.hpp"
+#include "cfrc/ui/session_chart.hpp"
 #include "cfrc/ui/tui_model.hpp"
 
 #include <ftxui/component/component.hpp>
@@ -32,9 +34,11 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <iomanip>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -75,6 +79,35 @@ struct SharedData {
     std::atomic<bool> exit_requested{false};
 };
 
+enum class SessionModal {
+    None,
+    StopRetention,
+    SaveRetention,
+    DeleteConfirm,
+};
+
+struct SessionUiState {
+    std::optional<SessionDetails> active;
+    std::vector<SessionDetails> history;
+    std::string error;
+    bool history_loaded = false;
+    std::string review_id;
+    ui::TuiListState history_list;
+    ui::TuiListState snapshot_list;
+    SessionModal modal = SessionModal::None;
+    int modal_index = 0;
+    std::string modal_target_id;
+    bool start_prompt = false;
+    std::optional<Problem> start_problem;
+    std::string start_path;
+    bool snapshot_view_open = false;
+    bool snapshot_diff = false;
+    int snapshot_index = -1;
+    std::string snapshot_title;
+    std::vector<std::string> snapshot_lines;
+    int snapshot_scroll = 0;
+};
+
 struct UiState {
     int tab = ui::kTuiTabDashboard;
     ui::TuiListState rating_list;
@@ -89,6 +122,7 @@ struct UiState {
     bool settings_edit_active = false;
     std::string settings_edit_buffer;
     bool show_help = false;
+    SessionUiState session;
     std::string status;
     std::chrono::steady_clock::time_point status_until{};
     bool status_is_refreshing = false;
@@ -1057,6 +1091,697 @@ Element render_settings_screen(
     return vbox(std::move(rows)) | flex;
 }
 
+std::string format_tui_clock(std::int64_t timestamp) {
+    if (timestamp <= 0) {
+        return "--:--:--";
+    }
+    const auto sys_time = std::chrono::system_clock::time_point{std::chrono::seconds{timestamp}};
+    const auto day_point = std::chrono::floor<std::chrono::days>(sys_time);
+    const std::chrono::hh_mm_ss time{sys_time - day_point};
+    std::ostringstream out;
+    out << std::setfill('0') << std::setw(2) << time.hours().count() << ':'
+        << std::setw(2) << time.minutes().count() << ':'
+        << std::setw(2) << time.seconds().count();
+    return out.str();
+}
+
+std::string format_tui_datetime(std::int64_t timestamp) {
+    if (timestamp <= 0) {
+        return "-";
+    }
+    const auto sys_time = std::chrono::system_clock::time_point{std::chrono::seconds{timestamp}};
+    const auto day_point = std::chrono::floor<std::chrono::days>(sys_time);
+    const std::chrono::year_month_day date{day_point};
+    const std::chrono::hh_mm_ss time{sys_time - day_point};
+    std::ostringstream out;
+    out << std::setfill('0') << std::setw(4) << static_cast<int>(date.year()) << '-'
+        << std::setw(2) << static_cast<unsigned>(date.month()) << '-'
+        << std::setw(2) << static_cast<unsigned>(date.day()) << ' '
+        << std::setw(2) << time.hours().count() << ':'
+        << std::setw(2) << time.minutes().count();
+    return out.str();
+}
+
+std::string format_tui_duration(std::int64_t seconds) {
+    if (seconds < 0) {
+        seconds = 0;
+    }
+    const std::int64_t hours = seconds / 3600;
+    const std::int64_t minutes = (seconds % 3600) / 60;
+    const std::int64_t secs = seconds % 60;
+    std::ostringstream out;
+    if (hours > 0) {
+        out << hours << "h" << minutes << "m";
+    } else if (minutes > 0) {
+        out << minutes << "m" << secs << "s";
+    } else {
+        out << secs << "s";
+    }
+    return out.str();
+}
+
+std::string tui_segment_label(const SessionSegment& segment) {
+    if (segment.contest_id && !segment.problem_index.empty()) {
+        return std::to_string(*segment.contest_id) + segment.problem_index;
+    }
+    if (!segment.label.empty()) {
+        return segment.label;
+    }
+    return "freeform";
+}
+
+int session_history_visible_rows() {
+    const auto term = Terminal::Size();
+    return std::clamp(term.dimy - 16, 3, 14);
+}
+
+int session_snapshot_visible_rows() {
+    const auto term = Terminal::Size();
+    return std::clamp(term.dimy - 25, 2, 6);
+}
+
+int session_viewer_visible_lines() {
+    const auto term = Terminal::Size();
+    return std::max(3, term.dimy - 9);
+}
+
+const SessionDetails* review_session_details(const UiState& state, const std::string& id) {
+    if (id.empty()) {
+        return nullptr;
+    }
+    for (const auto& details : state.session.history) {
+        if (details.session.id == id) {
+            return &details;
+        }
+    }
+    return nullptr;
+}
+
+const SessionDetails* current_session_details(const UiState& state) {
+    if (!state.session.review_id.empty()) {
+        if (const auto* details = review_session_details(state, state.session.review_id)) {
+            return details;
+        }
+    }
+    if (state.session.active) {
+        return &*state.session.active;
+    }
+    return nullptr;
+}
+
+std::vector<std::string> split_text_lines(const std::string& text) {
+    std::vector<std::string> lines;
+    std::size_t start = 0;
+    while (start < text.size()) {
+        const auto pos = text.find('\n', start);
+        if (pos == std::string::npos) {
+            lines.push_back(text.substr(start));
+            break;
+        }
+        lines.push_back(text.substr(start, pos - start));
+        start = pos + 1;
+    }
+    return lines;
+}
+
+void open_snapshot_viewer(
+    UiState& state,
+    const SessionDetails& details,
+    int index,
+    bool diff_mode
+) {
+    auto& session_state = state.session;
+    session_state.snapshot_view_open = true;
+    session_state.snapshot_diff = diff_mode;
+    session_state.snapshot_scroll = 0;
+    session_state.snapshot_lines.clear();
+    session_state.snapshot_title = "Snapshot";
+    session_state.snapshot_index = index;
+    if (details.snapshots.empty()) {
+        session_state.snapshot_lines.push_back("No snapshots available for this session.");
+        return;
+    }
+    index = std::clamp(index, 0, static_cast<int>(details.snapshots.size()) - 1);
+    session_state.snapshot_index = index;
+    session_state.snapshot_list.selected = index;
+    const auto& meta = details.snapshots[static_cast<std::size_t>(index)];
+    const auto target = session_snapshot(meta.id, true);
+    if (!target) {
+        session_state.snapshot_title = "Snapshot #" + std::to_string(meta.id);
+        session_state.snapshot_lines.push_back("Snapshot metadata could not be loaded.");
+        return;
+    }
+    if (diff_mode) {
+        const int prev_index = ui::previous_snapshot_for_file(details.snapshots, index);
+        if (prev_index < 0) {
+            session_state.snapshot_title = "Diff snapshot #" + std::to_string(target->id);
+            session_state.snapshot_lines.push_back("No previous snapshot for this file to diff against.");
+            return;
+        }
+        const auto& base_meta = details.snapshots[static_cast<std::size_t>(prev_index)];
+        const auto base = session_snapshot(base_meta.id, true);
+        if (!base) {
+            session_state.snapshot_title = "Diff snapshot #" + std::to_string(target->id);
+            session_state.snapshot_lines.push_back("Previous snapshot metadata could not be loaded.");
+            return;
+        }
+        session_state.snapshot_title = "Diff #" + std::to_string(base->id) + " -> #" +
+            std::to_string(target->id) + "  \xC2\xB7  " + format_tui_clock(target->ts) +
+            "  \xC2\xB7  " + snapshot_trigger_to_string(target->trigger);
+        if (!base->content || !target->content) {
+            session_state.snapshot_lines.push_back(
+                "Snapshot content unavailable (pruned by retention mode or exceeded size limit)."
+            );
+            return;
+        }
+        const DiffStats stats = compute_diff_stats(*base->content, *target->content);
+        session_state.snapshot_lines.push_back(
+            "--- snapshot " + std::to_string(base->id) + " (" + format_tui_clock(base->ts) + ")"
+        );
+        session_state.snapshot_lines.push_back(
+            "+++ snapshot " + std::to_string(target->id) + " (" +
+            format_tui_clock(target->ts) + ")"
+        );
+        if (stats.patch.empty()) {
+            session_state.snapshot_lines.push_back("(no changes)");
+        } else {
+            auto patch_lines = split_text_lines(stats.patch);
+            session_state.snapshot_lines.insert(
+                session_state.snapshot_lines.end(),
+                patch_lines.begin(),
+                patch_lines.end()
+            );
+        }
+        return;
+    }
+
+    session_state.snapshot_title = "Snapshot #" + std::to_string(target->id) + "  \xC2\xB7  " +
+        format_tui_clock(target->ts) + "  \xC2\xB7  " +
+        snapshot_trigger_to_string(target->trigger);
+    if (!target->label.empty()) {
+        session_state.snapshot_title += "  \xC2\xB7  " + target->label;
+    }
+    if (!target->content) {
+        session_state.snapshot_lines.push_back(
+            "Snapshot content unavailable (pruned by retention mode or exceeded size limit)."
+        );
+        return;
+    }
+    auto lines = split_text_lines(*target->content);
+    if (lines.empty()) {
+        lines.push_back("(empty file)");
+    }
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        std::ostringstream out;
+        out << std::setfill(' ') << std::setw(5) << (i + 1) << " | " << lines[i];
+        session_state.snapshot_lines.push_back(out.str());
+    }
+}
+
+void refresh_session_tui_state(
+    const Config& cfg,
+    const std::string& handle,
+    UiState& state,
+    bool force_history
+) {
+    try {
+        auto active = describe_active_session(cfg, handle);
+        bool active_changed = active.has_value() != state.session.active.has_value();
+        if (active && state.session.active) {
+            active_changed = active->session.id != state.session.active->session.id;
+        }
+        state.session.active = std::move(active);
+        if (force_history || active_changed || !state.session.history_loaded) {
+            std::vector<SessionDetails> history;
+            for (const auto& session : list_sessions(cfg, handle, 20)) {
+                if (auto details = describe_session(cfg, session.id)) {
+                    history.push_back(std::move(*details));
+                }
+            }
+            state.session.history = std::move(history);
+            state.session.history_loaded = true;
+        }
+        state.session.error.clear();
+        if (!state.session.review_id.empty() &&
+            review_session_details(state, state.session.review_id) == nullptr) {
+            state.session.review_id.clear();
+        }
+    } catch (const std::exception& err) {
+        state.session.error = err.what();
+    }
+}
+
+const std::vector<RetentionMode>& stop_retention_choices() {
+    static const std::vector<RetentionMode> kChoices = {
+        RetentionMode::All,
+        RetentionMode::Submissions,
+        RetentionMode::Activity,
+        RetentionMode::Delete,
+    };
+    return kChoices;
+}
+
+const std::vector<RetentionMode>& save_retention_choices() {
+    static const std::vector<RetentionMode> kChoices = {
+        RetentionMode::All,
+        RetentionMode::Submissions,
+        RetentionMode::Activity,
+    };
+    return kChoices;
+}
+
+std::vector<std::string> session_modal_labels(SessionModal modal) {
+    switch (modal) {
+    case SessionModal::StopRetention:
+        return {
+            "All \xE2\x80\x94 keep activity and all snapshots",
+            "Submissions \xE2\x80\x94 keep snapshots near submissions",
+            "Activity \xE2\x80\x94 keep timeline, drop snapshot content",
+            "Delete \xE2\x80\x94 remove this session completely",
+            "Cancel",
+        };
+    case SessionModal::SaveRetention:
+        return {
+            "All \xE2\x80\x94 keep available snapshot content",
+            "Submissions \xE2\x80\x94 keep only snapshots near submissions",
+            "Activity \xE2\x80\x94 drop all snapshot content",
+            "Cancel",
+        };
+    case SessionModal::DeleteConfirm:
+        return {"Cancel", "Delete session permanently"};
+    case SessionModal::None:
+        break;
+    }
+    return {};
+}
+
+Element render_session_start_prompt(const UiState& state, bool use_color) {
+    Elements rows;
+    rows.push_back(accent_text("Start session", use_color) | bold);
+    rows.push_back(text(" "));
+    if (state.session.start_problem) {
+        const auto& problem = *state.session.start_problem;
+        rows.push_back(hbox({
+            text("Problem  ") | dim,
+            text(std::to_string(problem.contest_id) + problem.index) | bold,
+            text("  " + problem.name),
+        }));
+    }
+    rows.push_back(text(" "));
+    rows.push_back(hbox({
+        text("File path  ") | dim,
+        text(state.session.start_path + "_") | bold,
+    }));
+    rows.push_back(text(" "));
+    rows.push_back(text("Enter starts a background watcher; the session continues even if you exit the TUI.") | dim);
+    rows.push_back(text("Esc cancels.") | dim);
+    return vbox(std::move(rows)) | flex;
+}
+
+Element render_session_modal(const UiState& state, bool use_color) {
+    Elements rows;
+    std::string title;
+    switch (state.session.modal) {
+    case SessionModal::StopRetention:
+        title = "Stop session " + state.session.modal_target_id + " \xE2\x80\x94 choose retention";
+        break;
+    case SessionModal::SaveRetention:
+        title = "Save session " + state.session.modal_target_id + " \xE2\x80\x94 retention mode";
+        break;
+    case SessionModal::DeleteConfirm:
+        title = "Delete session " + state.session.modal_target_id + "?";
+        break;
+    case SessionModal::None:
+        return text("");
+    }
+    rows.push_back(accent_text(title, use_color) | bold);
+    rows.push_back(text(" "));
+    const auto labels = session_modal_labels(state.session.modal);
+    for (std::size_t i = 0; i < labels.size(); ++i) {
+        const bool selected = static_cast<int>(i) == state.session.modal_index;
+        const std::string marker = selected ? "\xE2\x80\xBA " : "  ";
+        Element line = hbox({
+            selected ? accent_text(marker, use_color) : text(marker),
+            text(labels[i]),
+        });
+        if (selected) {
+            line = line | bold;
+        }
+        rows.push_back(line);
+    }
+    rows.push_back(text(" "));
+    if (state.session.modal == SessionModal::DeleteConfirm) {
+        rows.push_back(text("This removes tracked events, snapshots and submission links.") | dim);
+    }
+    rows.push_back(text("\xE2\x86\x91\xE2\x86\x93 choose  \xC2\xB7  Enter confirm  \xC2\xB7  Esc cancel") | dim);
+    return vbox(std::move(rows)) | flex;
+}
+
+Element render_snapshot_viewer(UiState& state, bool use_color) {
+    const auto term = Terminal::Size();
+    const int visible = session_viewer_visible_lines();
+    auto& session_state = state.session;
+    const int line_count = static_cast<int>(session_state.snapshot_lines.size());
+    const int max_scroll = std::max(0, line_count - visible);
+    session_state.snapshot_scroll = std::clamp(session_state.snapshot_scroll, 0, max_scroll);
+
+    Elements rows;
+    rows.push_back(accent_text(session_state.snapshot_title, use_color) | bold);
+    rows.push_back(text(
+        session_state.snapshot_diff
+            ? "mode: diff (d content \xC2\xB7 [ ] prev/next snapshot)"
+            : "mode: content (d diff \xC2\xB7 [ ] prev/next snapshot)"
+    ) | dim);
+    rows.push_back(separatorLight() | dim);
+
+    const int end = std::min(line_count, session_state.snapshot_scroll + visible);
+    for (int i = session_state.snapshot_scroll; i < end; ++i) {
+        const std::string& line = session_state.snapshot_lines[static_cast<std::size_t>(i)];
+        Element element = text(ui::truncate_text(
+            line,
+            static_cast<std::size_t>(std::max(20, term.dimx - 4))
+        ));
+        if (use_color && session_state.snapshot_diff && !line.empty()) {
+            if (line.size() >= 3 && line[0] == '-' && line[1] == '-' && line[2] == '-') {
+                element = element | dim;
+            } else if (line.front() == '+') {
+                element = element | ftxui::color(Color::Green);
+            } else if (line.front() == '-') {
+                element = element | ftxui::color(Color::Red);
+            }
+        }
+        rows.push_back(element);
+    }
+    if (line_count == 0) {
+        rows.push_back(text("(empty)") | dim);
+    }
+    rows.push_back(filler());
+    rows.push_back(text(
+        "\xE2\x86\x91\xE2\x86\x93 scroll  \xC2\xB7  PgUp/PgDn page  \xC2\xB7  [ ] snapshot  \xC2\xB7  d diff/content  \xC2\xB7  Esc close"
+    ) | dim);
+    return vbox(std::move(rows)) | flex;
+}
+
+Element session_history_row(
+    const SessionDetails& details,
+    bool selected,
+    bool use_color
+) {
+    const auto& session = details.session;
+    const std::string marker = selected ? "\xE2\x80\xBA " : "  ";
+    Element marker_element = selected ? accent_text(marker, use_color) : text(marker);
+
+    std::string problem = "-";
+    if (!details.segments.empty()) {
+        problem = tui_segment_label(details.segments.front());
+        if (details.segments.size() > 1) {
+            problem += "+" + std::to_string(details.segments.size() - 1);
+        }
+    }
+    Element line = hbox({
+        marker_element,
+        text(ui::pad_right(ui::truncate_text(session.id, 22), 22)),
+        text(" "),
+        text(ui::pad_right(format_tui_datetime(session.started_at), 16)),
+        text(" "),
+        text(ui::pad_right(format_tui_duration(details.summary.duration_seconds), 7)),
+        text(" "),
+        text(ui::pad_right(ui::truncate_text(problem, 11), 11)),
+        text(" "),
+        text(ui::pad_right(ui::truncate_text(session_status_to_string(session.status), 9), 9)),
+        text(" "),
+        text(ui::pad_left(std::to_string(details.summary.edit_count), 4)),
+        text(" "),
+        text(ui::pad_left(std::to_string(details.summary.snapshot_count), 4)),
+    });
+    if (selected) {
+        line = line | bold;
+    }
+    return line;
+}
+
+Element render_session_screen(
+    UiState& state,
+    const Config& cfg,
+    const std::string& handle,
+    const std::string& config_path,
+    bool use_color
+) {
+    (void)handle;
+    (void)config_path;
+    if (state.session.modal != SessionModal::None) {
+        return render_session_modal(state, use_color);
+    }
+    if (state.session.snapshot_view_open) {
+        return render_snapshot_viewer(state, use_color);
+    }
+
+    const auto term = Terminal::Size();
+    const SessionDetails* details = current_session_details(state);
+    if (details == nullptr) {
+        Elements rows;
+        rows.push_back(hbox({
+            text("\xE2\x80\xA2 ") | dim,
+            text("Session history") | bold,
+            text("  \xC2\xB7  ") | dim,
+            text(std::to_string(state.session.history.size()) + " session(s)") | dim,
+        }));
+        rows.push_back(text("No active session. Start one from Problems or Recommendations with `g`.") | dim);
+        if (!state.session.error.empty()) {
+            rows.push_back(styled_text("! " + state.session.error, Color::Yellow, use_color));
+        }
+        rows.push_back(text(" "));
+        if (state.session.history.empty()) {
+            rows.push_back(text("No sessions recorded yet.") | dim);
+            return vbox(std::move(rows)) | flex;
+        }
+
+        const int visible = session_history_visible_rows();
+        ui::clamp_list(state.session.history_list, state.session.history.size(), visible);
+        rows.push_back(text(
+            "  " + ui::pad_right("ID", 22) + " " +
+            ui::pad_right("Started", 16) + " " +
+            ui::pad_right("Dur", 7) + " " +
+            ui::pad_right("Problem", 11) + " " +
+            ui::pad_right("Status", 9) + " " +
+            ui::pad_left("Edit", 4) + " " +
+            ui::pad_left("Snap", 4)
+        ) | dim);
+
+        const int count = static_cast<int>(state.session.history.size());
+        const int end_row = std::min(count, state.session.history_list.scroll + visible);
+        for (int row = state.session.history_list.scroll; row < end_row; ++row) {
+            rows.push_back(session_history_row(
+                state.session.history[static_cast<std::size_t>(row)],
+                row == state.session.history_list.selected,
+                use_color
+            ));
+        }
+        return vbox(std::move(rows)) | flex;
+    }
+
+    const bool is_review = !state.session.review_id.empty() &&
+        review_session_details(state, state.session.review_id) == details;
+    Elements rows;
+    rows.push_back(hbox({
+        text("\xE2\x80\xA2 ") | dim,
+        text("Session " + details->session.id) | bold,
+        text("  ") | dim,
+        styled_text(
+            session_status_to_string(details->session.status),
+            details->session.status == SessionStatus::Active ? Color::Green : Color::GrayLight,
+            use_color
+        ),
+        text("  \xC2\xB7  " + session_mode_to_string(details->session.mode)) | dim,
+        !is_review && details->session.status == SessionStatus::Active
+            ? styled_text("  \xC2\xB7  LIVE", Color::Green, use_color)
+            : styled_text("  \xC2\xB7  review", Color::Yellow, use_color),
+    }));
+
+    std::string problem_line = "Problems: ";
+    if (details->segments.empty()) {
+        problem_line += "-";
+    } else {
+        for (std::size_t i = 0; i < details->segments.size(); ++i) {
+            if (i > 0) {
+                problem_line += ", ";
+            }
+            problem_line += tui_segment_label(details->segments[i]);
+            if (!details->segments[i].problem_name.empty()) {
+                problem_line += " (" + details->segments[i].problem_name + ")";
+            }
+        }
+    }
+    rows.push_back(text(problem_line) | dim);
+    if (!details->files.empty()) {
+        std::string file_line = "Files: ";
+        if (details->files.size() == 1) {
+            file_line += details->files.front().path;
+        } else {
+            file_line += details->files.front().path + " (+" +
+                std::to_string(details->files.size() - 1) + " more)";
+        }
+        rows.push_back(text(ui::truncate_text(file_line, static_cast<std::size_t>(std::max(20, term.dimx - 4)))) | dim);
+    }
+    rows.push_back(hbox({
+        text("Duration ") | dim,
+        text(format_tui_duration(details->summary.duration_seconds)) | bold,
+        text("  \xC2\xB7  Active ") | dim,
+        text(format_tui_duration(details->summary.active_seconds)),
+        text("  \xC2\xB7  Edits ") | dim,
+        text(std::to_string(details->summary.edit_count)),
+        text("  \xC2\xB7  Snapshots ") | dim,
+        text(std::to_string(details->summary.snapshot_count)),
+        text("  \xC2\xB7  Retention ") | dim,
+        text(retention_mode_to_string(details->session.retention)),
+    }));
+    if (details->submission_stats.submission_count > 0) {
+        rows.push_back(hbox({
+            text("Submissions ") | dim,
+            text(std::to_string(details->submission_stats.submission_count)) | bold,
+            text("  \xC2\xB7  ") | dim,
+            styled_text(
+                details->submission_stats.solved ? "solved" : "unsolved",
+                details->submission_stats.solved ? Color::Green : Color::Yellow,
+                use_color
+            ),
+            details->submission_stats.first_ok_offset_seconds
+                ? text("  \xC2\xB7  first AC +" + format_tui_duration(*details->submission_stats.first_ok_offset_seconds)) | dim
+                : text(""),
+        }));
+    } else if (!is_review) {
+        rows.push_back(text("No submissions linked yet \xC2\xB7 press r to refresh/sync") | dim);
+    }
+
+    rows.push_back(text(" "));
+    rows.push_back(text(
+        "Activity  (edits per " + std::to_string(details->timeline.bucket_seconds) + "s)"
+    ) | dim);
+    SessionChartOptions chart_options;
+    chart_options.width = std::max(30, term.dimx - 4);
+    chart_options.height = std::clamp(term.dimy - 28, 2, 5);
+    chart_options.ascii = false;
+    chart_options.color = false;
+    for (const auto& line : render_session_timeline(details->timeline, chart_options)) {
+        rows.push_back(text(line) | dim);
+    }
+
+    if (details->segments.size() > 1) {
+        rows.push_back(text(" "));
+        rows.push_back(text("Segments") | dim);
+        const std::size_t shown_segments = std::min<std::size_t>(details->segments.size(), 4);
+        for (std::size_t i = 0; i < shown_segments; ++i) {
+            const auto& segment = details->segments[i];
+            const auto summary = compute_segment_summary(
+                segment,
+                details->events,
+                details->files,
+                0,
+                cfg.session.idle_threshold_seconds
+            );
+            rows.push_back(hbox({
+                text("  #" + ui::pad_left(std::to_string(segment.id), 2) + "  ") | dim,
+                text(ui::pad_right(ui::truncate_text(tui_segment_label(segment), 10), 10)) | bold,
+                text(" "),
+                text(ui::pad_right(ui::truncate_text(segment.status, 8), 8)),
+                text(" edits " + std::to_string(summary.edit_count)) | dim,
+                text("  active " + format_tui_duration(summary.active_seconds)) | dim,
+                text("  " + segment.source) | dim,
+            }));
+        }
+        if (details->segments.size() > shown_segments) {
+            rows.push_back(text("  ... " + std::to_string(details->segments.size() - shown_segments) +
+                                 " more segment(s)") | dim);
+        }
+    }
+
+    rows.push_back(text(" "));
+    rows.push_back(hbox({
+        text("Snapshots") | dim,
+        text("  \xE2\x86\x91\xE2\x86\x93 select  \xC2\xB7  v view  \xC2\xB7  d diff") | dim,
+    }));
+    if (details->snapshots.empty()) {
+        rows.push_back(text("  No snapshots.") | dim);
+    } else {
+        const int visible = session_snapshot_visible_rows();
+        ui::clamp_list(state.session.snapshot_list, details->snapshots.size(), visible);
+        const int count = static_cast<int>(details->snapshots.size());
+        const int end_row = std::min(count, state.session.snapshot_list.scroll + visible);
+        for (int row = state.session.snapshot_list.scroll; row < end_row; ++row) {
+            const auto& snapshot = details->snapshots[static_cast<std::size_t>(row)];
+            const bool selected = row == state.session.snapshot_list.selected;
+            const std::string marker = selected ? "\xE2\x80\xBA " : "  ";
+            Element line = hbox({
+                selected ? accent_text(marker, use_color) : text(marker),
+                text(ui::pad_left(std::to_string(snapshot.id), 4)),
+                text(" "),
+                text(format_tui_clock(snapshot.ts)),
+                text(" "),
+                text(ui::pad_right(snapshot_trigger_to_string(snapshot.trigger), 10)),
+                text(" "),
+                text(ui::pad_right(ui::truncate_text(snapshot.label, 12), 12)),
+                text(" "),
+                text(ui::pad_left(std::to_string(snapshot.lines), 5) + " lines"),
+                text("  "),
+                text(ui::pad_left(std::to_string(snapshot.size_bytes), 7) + " B"),
+                text("  "),
+                styled_text(
+                    (snapshot.has_content || snapshot.content.has_value()) ? "stored" : "pruned",
+                    (snapshot.has_content || snapshot.content.has_value()) ? Color::GrayLight : Color::Yellow,
+                    use_color
+                ),
+            });
+            if (selected) {
+                line = line | bold;
+            }
+            rows.push_back(line);
+        }
+    }
+
+    if (!details->submissions.empty()) {
+        rows.push_back(text(" "));
+        rows.push_back(text("Recent submissions") | dim);
+        const std::size_t shown = std::min<std::size_t>(details->submissions.size(), 2);
+        for (std::size_t i = details->submissions.size() - shown; i < details->submissions.size(); ++i) {
+            const auto& submission = details->submissions[i];
+            rows.push_back(hbox({
+                text("  " + format_tui_clock(submission.creation_time_seconds)) | dim,
+                text("  "),
+                styled_text(
+                    ui::pad_right(submission.verdict, 14),
+                    submission.solved() ? Color::Green : Color::Red,
+                    use_color
+                ),
+                text("  +" + format_tui_duration(
+                    std::max<std::int64_t>(0, submission.creation_time_seconds - details->session.started_at)
+                )) | dim,
+            }));
+        }
+    }
+
+    return vbox(std::move(rows)) | flex;
+}
+
+std::string session_footer_hint(const UiState& state) {
+    if (state.session.start_prompt) {
+        return "type file path  \xC2\xB7  Enter start session  \xC2\xB7  Esc cancel";
+    }
+    if (state.session.modal != SessionModal::None) {
+        return "\xE2\x86\x91\xE2\x86\x93 choose  \xC2\xB7  Enter confirm  \xC2\xB7  Esc cancel";
+    }
+    if (state.session.snapshot_view_open) {
+        return "\xE2\x86\x91\xE2\x86\x93 scroll  \xC2\xB7  [ ] snapshot  \xC2\xB7  d diff/content  \xC2\xB7  Esc close";
+    }
+    const SessionDetails* details = current_session_details(state);
+    if (details != nullptr) {
+        if (!state.session.review_id.empty()) {
+            return "\xE2\x86\x91\xE2\x86\x93 snapshots  \xC2\xB7  v view  \xC2\xB7  d diff  \xC2\xB7  m save mode  \xC2\xB7  D delete  \xC2\xB7  Esc back";
+        }
+        return "\xE2\x86\x91\xE2\x86\x93 snapshots  \xC2\xB7  v view  \xC2\xB7  d diff  \xC2\xB7  x stop  \xC2\xB7  Tab switch  \xC2\xB7  r refresh";
+    }
+    return "\xE2\x86\x91\xE2\x86\x93 select  \xC2\xB7  Enter review  \xC2\xB7  m save mode  \xC2\xB7  D delete  \xC2\xB7  Tab switch";
+}
+
 Element render_help_screen(bool use_color) {
     Elements rows;
     Element title = text("Key bindings") | bold;
@@ -1067,7 +1792,7 @@ Element render_help_screen(bool use_color) {
     rows.push_back(text(" "));
     rows.push_back(text("Global") | dim);
     rows.push_back(text("  Tab / Shift+Tab / \xE2\x86\x90\xE2\x86\x92   switch tab"));
-    rows.push_back(text("  1..6                          jump to tab"));
+    rows.push_back(text("  1..7                          jump to tab"));
     rows.push_back(text("  r                             refresh rating, data and recommendations"));
     rows.push_back(text("  t                             show/hide problem tags"));
     rows.push_back(text("  ?                             help"));
@@ -1079,12 +1804,21 @@ Element render_help_screen(bool use_color) {
     rows.push_back(text("  \xE2\x86\x91\xE2\x86\x93                             select"));
     rows.push_back(text("  o / s                         open problem / submit page"));
     rows.push_back(text("  k / e / h / i                 skip / too easy / too hard / interested"));
+    rows.push_back(text("  g                             start session for selected problem"));
     rows.push_back(text("Problems") | dim);
     rows.push_back(text("  /                             search name, ID or tag"));
     rows.push_back(text("  f                             cycle filter"));
     rows.push_back(text("  o / s                         open / submit"));
+    rows.push_back(text("  g                             start session for selected problem"));
     rows.push_back(text("Submissions") | dim);
     rows.push_back(text("  f                             cycle filter"));
+    rows.push_back(text("Session") | dim);
+    rows.push_back(text("  \xE2\x86\x91\xE2\x86\x93 / j/k                       select history row or snapshot"));
+    rows.push_back(text("  Enter / v                     review selected session or view snapshot"));
+    rows.push_back(text("  d                             diff selected snapshot vs previous"));
+    rows.push_back(text("  x                             stop active session (retention modal)"));
+    rows.push_back(text("  m / D                         save retention mode / delete session"));
+    rows.push_back(text("  Esc                           close viewer or leave review"));
     rows.push_back(text("Settings") | dim);
     rows.push_back(text("  \xE2\x86\x91\xE2\x86\x93                             select preference"));
     rows.push_back(text("  e / Enter                     edit selected preference"));
@@ -1146,6 +1880,7 @@ Element render_tui(
               {"Recs", ui::kTuiTabRecommendations},
               {"Problems", ui::kTuiTabProblems},
               {"Subs", ui::kTuiTabSubmissions},
+              {"Session", ui::kTuiTabSession},
               {"Settings", ui::kTuiTabSettings},
           }
         : std::vector<std::pair<std::string, int>>{
@@ -1154,6 +1889,7 @@ Element render_tui(
               {"Recommendations", ui::kTuiTabRecommendations},
               {"Problems", ui::kTuiTabProblems},
               {"Submissions", ui::kTuiTabSubmissions},
+              {"Session", ui::kTuiTabSession},
               {"Settings", ui::kTuiTabSettings},
           };
     Elements tab_elements;
@@ -1168,6 +1904,9 @@ Element render_tui(
     std::string footer_hint;
     if (state.show_help) {
         footer_hint = "? or Esc close  \xC2\xB7  q quit";
+    } else if (state.session.start_prompt || state.session.modal != SessionModal::None ||
+               state.session.snapshot_view_open || state.tab == ui::kTuiTabSession) {
+        footer_hint = session_footer_hint(state);
     } else if (state.tab == ui::kTuiTabRating) {
         footer_hint =
             "\xE2\x86\x91\xE2\x86\x93 select  \xC2\xB7  Tab switch  \xC2\xB7  r refresh  \xC2\xB7  q quit";
@@ -1197,6 +1936,10 @@ Element render_tui(
     Element content;
     if (state.show_help) {
         content = render_help_screen(use_color);
+    } else if (state.session.start_prompt) {
+        content = render_session_start_prompt(state, use_color);
+    } else if (state.tab == ui::kTuiTabSession) {
+        content = render_session_screen(state, cfg, handle, config_path, use_color);
     } else if (state.tab == ui::kTuiTabDashboard) {
         content = render_dashboard(snapshot, cfg, handle, use_color);
     } else if (state.tab == ui::kTuiTabRating) {
@@ -1376,6 +2119,7 @@ bool start_full_refresh(
 
         try {
             (void)sync_codeforces_data(cfg, handle, SyncOptions{true});
+            (void)sync_all_sessions_from_cached_submissions(cfg, handle);
         } catch (const std::exception& err) {
             if (recommendation_error.empty()) {
                 recommendation_error = err.what();
@@ -1483,9 +2227,25 @@ void run_tui(const GlobalOptions& global_opts, bool force_refresh) {
     }
 
     UiState state;
+    refresh_session_tui_state(cfg, handle, state, true);
     StatusTimer status_timer;
     ScreenInteractive screen = ScreenInteractive::Fullscreen();
     const bool use_color = !global_opts.no_color;
+    std::atomic<bool> session_tab_active{false};
+
+    std::jthread session_tick_thread([&](std::stop_token stop) {
+        while (!stop.stop_requested()) {
+            for (int i = 0; i < 3; ++i) {
+                if (stop.stop_requested()) {
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            }
+            if (session_tab_active.load() && !shared->exit_requested.load()) {
+                screen.PostEvent(Event::Custom);
+            }
+        }
+    });
 
     std::jthread status_timer_thread([&](std::stop_token stop) {
         std::uint64_t processed_revision = 0;
@@ -1519,11 +2279,40 @@ void run_tui(const GlobalOptions& global_opts, bool force_refresh) {
         return render_tui(state, snapshot, cfg, handle, global_opts.config_path, use_color);
     });
 
+    auto begin_session_start = [&](const Problem& problem) {
+        try {
+            if (describe_active_session(cfg, handle).has_value()) {
+                set_transient_status(
+                    state,
+                    status_timer,
+                    "An active session is running; stop it first in the Session tab"
+                );
+                return;
+            }
+        } catch (const std::exception&) {
+            // Proceed to the prompt; start_session will surface any real error.
+        }
+        state.session.start_prompt = true;
+        state.session.start_problem = problem;
+        if (!cfg.session.last_file.empty()) {
+            state.session.start_path = cfg.session.last_file;
+        } else {
+            state.session.start_path =
+                "./" + std::to_string(problem.contest_id) + problem.index + ".cpp";
+        }
+        clear_status(state, status_timer);
+    };
+
     auto activate_tab = [&](int tab) {
         state.tab = tab;
         state.problem_search_active = false;
         state.settings_edit_active = false;
+        session_tab_active.store(state.tab == ui::kTuiTabSession);
         clear_status(state, status_timer);
+        if (state.tab == ui::kTuiTabSession) {
+            refresh_session_tui_state(cfg, handle, state, true);
+            return;
+        }
         if (state.tab == ui::kTuiTabRecommendations) {
             bool should_load = false;
             {
@@ -1564,8 +2353,237 @@ void run_tui(const GlobalOptions& global_opts, bool force_refresh) {
             }
             if (!busy && state.status_is_refreshing) {
                 clear_status(state, status_timer);
+                state.session.history_loaded = false;
+            }
+            if (state.tab == ui::kTuiTabSession && !state.session.start_prompt &&
+                state.session.modal == SessionModal::None &&
+                !state.session.snapshot_view_open) {
+                refresh_session_tui_state(cfg, handle, state, false);
             }
             return false;
+        }
+
+        // Session modal states: start prompt, retention/delete chooser, snapshot viewer.
+        if (state.session.start_prompt) {
+            if (event == Event::Escape) {
+                state.session.start_prompt = false;
+                state.session.start_problem.reset();
+                state.session.start_path.clear();
+                set_transient_status(state, status_timer, "Session start cancelled");
+                return true;
+            }
+            if (event == Event::Return) {
+                if (state.session.start_path.empty()) {
+                    set_transient_status(state, status_timer, "File path must not be empty");
+                    return true;
+                }
+                std::string started_id;
+                try {
+                    SessionStartOptions options;
+                    if (state.session.start_problem) {
+                        options.contest_id = state.session.start_problem->contest_id;
+                        options.problem_index = state.session.start_problem->index;
+                    }
+                    options.file_path = state.session.start_path;
+                    const Session session = start_session(cfg, handle, options);
+                    started_id = session.id;
+                    try {
+                        (void)spawn_background_watcher(session.id, global_opts.config_path);
+                    } catch (...) {
+                        delete_session(session.id);
+                        throw;
+                    }
+                    Config updated = cfg;
+                    updated.session.last_file = state.session.start_path;
+                    ConfigManager::save(updated, global_opts.config_path);
+                    cfg = updated;
+                    global_opts.reset_config();
+                    state.session.start_prompt = false;
+                    state.session.start_problem.reset();
+                    state.session.start_path.clear();
+                    state.session.review_id.clear();
+                    state.session.history_loaded = false;
+                    state.session.snapshot_list = {};
+                    activate_tab(ui::kTuiTabSession);
+                    refresh_session_tui_state(cfg, handle, state, true);
+                    set_transient_status(state, status_timer, "Session started: " + started_id);
+                } catch (const std::exception& err) {
+                    set_transient_status(state, status_timer, std::string("Start failed: ") + err.what());
+                }
+                return true;
+            }
+            if (event == Event::Backspace) {
+                if (!state.session.start_path.empty()) {
+                    state.session.start_path.pop_back();
+                }
+                return true;
+            }
+            if (event.is_character()) {
+                const std::string ch = event.character();
+                if (!ch.empty() && static_cast<unsigned char>(ch[0]) >= 32) {
+                    state.session.start_path += ch;
+                }
+                return true;
+            }
+            return true;
+        }
+
+        if (state.session.snapshot_view_open) {
+            auto& session_state = state.session;
+            const int visible = session_viewer_visible_lines();
+            const int line_count = static_cast<int>(session_state.snapshot_lines.size());
+            auto scroll_by = [&](int delta) {
+                const int max_scroll = std::max(0, line_count - visible);
+                session_state.snapshot_scroll =
+                    std::clamp(session_state.snapshot_scroll + delta, 0, max_scroll);
+            };
+            if (event == Event::Escape || event == Event::Character('q')) {
+                session_state.snapshot_view_open = false;
+                return true;
+            }
+            if (event == Event::ArrowUp || event == Event::Character('k')) {
+                scroll_by(-1);
+                return true;
+            }
+            if (event == Event::ArrowDown || event == Event::Character('j')) {
+                scroll_by(1);
+                return true;
+            }
+            if (event == Event::PageUp) {
+                scroll_by(-visible);
+                return true;
+            }
+            if (event == Event::PageDown) {
+                scroll_by(visible);
+                return true;
+            }
+            if (event == Event::Home) {
+                session_state.snapshot_scroll = 0;
+                return true;
+            }
+            if (event == Event::End) {
+                session_state.snapshot_scroll = std::max(0, line_count - visible);
+                return true;
+            }
+            if (event == Event::Character('[') || event == Event::Character(']')) {
+                const auto* details = current_session_details(state);
+                if (details && !details->snapshots.empty()) {
+                    const int delta = event == Event::Character(']') ? 1 : -1;
+                    const int next = std::clamp(
+                        session_state.snapshot_index + delta,
+                        0,
+                        static_cast<int>(details->snapshots.size()) - 1
+                    );
+                    open_snapshot_viewer(state, *details, next, session_state.snapshot_diff);
+                }
+                return true;
+            }
+            if (event == Event::Character('d') || event == Event::Character('D')) {
+                const auto* details = current_session_details(state);
+                if (details && !details->snapshots.empty()) {
+                    open_snapshot_viewer(
+                        state,
+                        *details,
+                        session_state.snapshot_index,
+                        !session_state.snapshot_diff
+                    );
+                }
+                return true;
+            }
+            return true;
+        }
+
+        if (state.session.modal != SessionModal::None) {
+            const auto labels = session_modal_labels(state.session.modal);
+            const int option_count = static_cast<int>(labels.size());
+            auto move_modal = [&](int delta) {
+                state.session.modal_index = std::clamp(
+                    state.session.modal_index + delta,
+                    0,
+                    std::max(0, option_count - 1)
+                );
+            };
+            if (event == Event::Escape) {
+                state.session.modal = SessionModal::None;
+                state.session.modal_target_id.clear();
+                set_transient_status(state, status_timer, "Cancelled");
+                return true;
+            }
+            if (event == Event::ArrowUp || event == Event::Character('k')) {
+                move_modal(-1);
+                return true;
+            }
+            if (event == Event::ArrowDown || event == Event::Character('j')) {
+                move_modal(1);
+                return true;
+            }
+            if (event == Event::Home) {
+                state.session.modal_index = 0;
+                return true;
+            }
+            if (event == Event::End) {
+                state.session.modal_index = std::max(0, option_count - 1);
+                return true;
+            }
+            if (event == Event::Return) {
+                const int index = state.session.modal_index;
+                const SessionModal modal = state.session.modal;
+                const std::string target = state.session.modal_target_id;
+                state.session.modal = SessionModal::None;
+                state.session.modal_target_id.clear();
+                if (modal == SessionModal::DeleteConfirm) {
+                    if (index == 1) {
+                        try {
+                            delete_session(target);
+                            if (state.session.review_id == target) {
+                                state.session.review_id.clear();
+                            }
+                            refresh_session_tui_state(cfg, handle, state, true);
+                            set_transient_status(state, status_timer, "Session deleted");
+                        } catch (const std::exception& err) {
+                            set_transient_status(state, status_timer, std::string("Delete failed: ") + err.what());
+                        }
+                    } else {
+                        set_transient_status(state, status_timer, "Cancelled");
+                    }
+                    return true;
+                }
+                const auto& choices = modal == SessionModal::StopRetention
+                    ? stop_retention_choices()
+                    : save_retention_choices();
+                if (index < 0 || index >= static_cast<int>(choices.size())) {
+                    set_transient_status(state, status_timer, "Cancelled");
+                    return true;
+                }
+                const RetentionMode mode = choices[static_cast<std::size_t>(index)];
+                try {
+                    if (modal == SessionModal::StopRetention) {
+                        (void)stop_session(cfg, handle, target, mode, true);
+                        state.session.review_id.clear();
+                        state.session.snapshot_list = {};
+                        refresh_session_tui_state(cfg, handle, state, true);
+                        set_transient_status(
+                            state,
+                            status_timer,
+                            mode == RetentionMode::Delete
+                                ? "Session stopped and deleted"
+                                : "Session stopped (" + retention_mode_to_string(mode) + ")"
+                        );
+                    } else {
+                        apply_session_retention(cfg, target, mode);
+                        refresh_session_tui_state(cfg, handle, state, true);
+                        set_transient_status(
+                            state,
+                            status_timer,
+                            "Retention saved: " + retention_mode_to_string(mode)
+                        );
+                    }
+                } catch (const std::exception& err) {
+                    set_transient_status(state, status_timer, std::string("Session action failed: ") + err.what());
+                }
+                return true;
+            }
+            return true;
         }
 
         // Modal text editing: problem search and preference editing.
@@ -1674,6 +2692,13 @@ void run_tui(const GlobalOptions& global_opts, bool force_refresh) {
             }
             return true;
         }
+        if (state.tab == ui::kTuiTabSession && !state.session.review_id.empty() &&
+            event == Event::Escape) {
+            state.session.review_id.clear();
+            state.session.snapshot_list = {};
+            clear_status(state, status_timer);
+            return true;
+        }
         if (event == Event::Character('q') || event == Event::Escape) {
             screen.Exit();
             return true;
@@ -1715,6 +2740,10 @@ void run_tui(const GlobalOptions& global_opts, bool force_refresh) {
             return true;
         }
         if (event == Event::Character('6')) {
+            activate_tab(ui::kTuiTabSession);
+            return true;
+        }
+        if (event == Event::Character('7')) {
             activate_tab(ui::kTuiTabSettings);
             return true;
         }
@@ -1781,6 +2810,16 @@ void run_tui(const GlobalOptions& global_opts, bool force_refresh) {
             }
             if (event == Event::PageDown) {
                 ui::move_list(state.recommendation_list, count, visible, 8);
+                return true;
+            }
+            if (event == Event::Character('g') || event == Event::Character('G')) {
+                const auto problem = selected_recommendation_problem(
+                    shared,
+                    state.recommendation_list.selected
+                );
+                if (problem) {
+                    begin_session_start(*problem);
+                }
                 return true;
             }
             if (event == Event::Character('o') || event == Event::Character('O')) {
@@ -1882,6 +2921,16 @@ void run_tui(const GlobalOptions& global_opts, bool force_refresh) {
                 ui::move_list(state.problems_list, matches.size(), visible, visible);
                 return true;
             }
+            if (event == Event::Character('g') || event == Event::Character('G')) {
+                if (!matches.empty()) {
+                    ui::clamp_list(state.problems_list, matches.size(), visible);
+                    const auto& problem = catalog.problems[
+                        matches[static_cast<std::size_t>(state.problems_list.selected)]
+                    ];
+                    begin_session_start(problem);
+                }
+                return true;
+            }
             if ((event == Event::Character('o') || event == Event::Character('O') ||
                  event == Event::Character('s') || event == Event::Character('S')) &&
                 !matches.empty()) {
@@ -1966,6 +3015,177 @@ void run_tui(const GlobalOptions& global_opts, bool force_refresh) {
                     opened ? (submit ? "Opened submit page in browser" : "Opened problem in browser")
                            : "Could not open browser"
                 );
+                return true;
+            }
+            return false;
+        }
+
+        if (state.tab == ui::kTuiTabSession) {
+            const SessionDetails* details = current_session_details(state);
+            if (details != nullptr) {
+                const int snap_count = static_cast<int>(details->snapshots.size());
+                const int visible = session_snapshot_visible_rows();
+                if (snap_count > 0) {
+                    ui::clamp_list(state.session.snapshot_list, details->snapshots.size(), visible);
+                }
+                if (event == Event::ArrowUp || event == Event::Character('k')) {
+                    if (snap_count > 0) {
+                        ui::move_list(state.session.snapshot_list, details->snapshots.size(), visible, -1);
+                    }
+                    return true;
+                }
+                if (event == Event::ArrowDown || event == Event::Character('j')) {
+                    if (snap_count > 0) {
+                        ui::move_list(state.session.snapshot_list, details->snapshots.size(), visible, 1);
+                    }
+                    return true;
+                }
+                if (event == Event::Home) {
+                    state.session.snapshot_list.selected = 0;
+                    ui::clamp_list(state.session.snapshot_list, details->snapshots.size(), visible);
+                    return true;
+                }
+                if (event == Event::End) {
+                    state.session.snapshot_list.selected = std::max(0, snap_count - 1);
+                    ui::clamp_list(state.session.snapshot_list, details->snapshots.size(), visible);
+                    return true;
+                }
+                if (event == Event::PageUp) {
+                    if (snap_count > 0) {
+                        ui::move_list(state.session.snapshot_list, details->snapshots.size(), visible, -visible);
+                    }
+                    return true;
+                }
+                if (event == Event::PageDown) {
+                    if (snap_count > 0) {
+                        ui::move_list(state.session.snapshot_list, details->snapshots.size(), visible, visible);
+                    }
+                    return true;
+                }
+                if (event == Event::Character('v') || event == Event::Character('V') ||
+                    event == Event::Return) {
+                    if (snap_count == 0) {
+                        set_transient_status(state, status_timer, "No snapshots to view");
+                    } else {
+                        ui::clamp_list(state.session.snapshot_list, details->snapshots.size(), visible);
+                        open_snapshot_viewer(
+                            state,
+                            *details,
+                            state.session.snapshot_list.selected,
+                            false
+                        );
+                    }
+                    return true;
+                }
+                if (event == Event::Character('d')) {
+                    if (snap_count == 0) {
+                        set_transient_status(state, status_timer, "No snapshots to diff");
+                    } else {
+                        ui::clamp_list(state.session.snapshot_list, details->snapshots.size(), visible);
+                        open_snapshot_viewer(
+                            state,
+                            *details,
+                            state.session.snapshot_list.selected,
+                            true
+                        );
+                    }
+                    return true;
+                }
+                if (event == Event::Character('x') || event == Event::Character('X')) {
+                    if (state.session.review_id.empty() && state.session.active) {
+                        state.session.modal = SessionModal::StopRetention;
+                        state.session.modal_index = 0;
+                        state.session.modal_target_id = state.session.active->session.id;
+                        clear_status(state, status_timer);
+                    } else {
+                        set_transient_status(state, status_timer, "No active session to stop");
+                    }
+                    return true;
+                }
+                if (event == Event::Character('m') || event == Event::Character('M')) {
+                    if (!state.session.review_id.empty()) {
+                        state.session.modal = SessionModal::SaveRetention;
+                        state.session.modal_index = 0;
+                        state.session.modal_target_id = state.session.review_id;
+                        clear_status(state, status_timer);
+                    } else {
+                        set_transient_status(state, status_timer, "Stop the active session first");
+                    }
+                    return true;
+                }
+                if (event == Event::Character('D')) {
+                    if (!state.session.review_id.empty()) {
+                        state.session.modal = SessionModal::DeleteConfirm;
+                        state.session.modal_index = 0;
+                        state.session.modal_target_id = state.session.review_id;
+                        clear_status(state, status_timer);
+                    } else {
+                        set_transient_status(state, status_timer, "Stop the active session first");
+                    }
+                    return true;
+                }
+                return false;
+            }
+
+            // History list view.
+            const int visible = session_history_visible_rows();
+            if (state.session.history.empty()) {
+                return false;
+            }
+            ui::clamp_list(state.session.history_list, state.session.history.size(), visible);
+            if (event == Event::ArrowUp || event == Event::Character('k')) {
+                ui::move_list(state.session.history_list, state.session.history.size(), visible, -1);
+                return true;
+            }
+            if (event == Event::ArrowDown || event == Event::Character('j')) {
+                ui::move_list(state.session.history_list, state.session.history.size(), visible, 1);
+                return true;
+            }
+            if (event == Event::Home) {
+                state.session.history_list.selected = 0;
+                ui::clamp_list(state.session.history_list, state.session.history.size(), visible);
+                return true;
+            }
+            if (event == Event::End) {
+                state.session.history_list.selected =
+                    static_cast<int>(state.session.history.size()) - 1;
+                ui::clamp_list(state.session.history_list, state.session.history.size(), visible);
+                return true;
+            }
+            if (event == Event::PageUp) {
+                ui::move_list(state.session.history_list, state.session.history.size(), visible, -visible);
+                return true;
+            }
+            if (event == Event::PageDown) {
+                ui::move_list(state.session.history_list, state.session.history.size(), visible, visible);
+                return true;
+            }
+            const size_t selected_index = static_cast<std::size_t>(
+                std::clamp(
+                    state.session.history_list.selected,
+                    0,
+                    static_cast<int>(state.session.history.size()) - 1
+                )
+            );
+            if (event == Event::Return || event == Event::Character('v') ||
+                event == Event::Character('V')) {
+                state.session.review_id = state.session.history[selected_index].session.id;
+                state.session.snapshot_list = {};
+                clear_status(state, status_timer);
+                return true;
+            }
+            if (event == Event::Character('m') || event == Event::Character('M')) {
+                state.session.modal = SessionModal::SaveRetention;
+                state.session.modal_index = 0;
+                state.session.modal_target_id = state.session.history[selected_index].session.id;
+                clear_status(state, status_timer);
+                return true;
+            }
+            if (event == Event::Character('D')) {
+                state.session.modal = SessionModal::DeleteConfirm;
+                state.session.modal_index = 0;
+                state.session.modal_target_id = state.session.history[selected_index].session.id;
+                clear_status(state, status_timer);
                 return true;
             }
             return false;

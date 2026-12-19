@@ -45,9 +45,12 @@ TEST_CASE("TUI tab cycling wraps correctly", "[tui]") {
     REQUIRE(cfrc::ui::next_tab(0, 1) == 1);
     REQUIRE(cfrc::ui::next_tab(1, 1) == 2);
     REQUIRE(cfrc::ui::next_tab(2, 1) == 3);
-    REQUIRE(cfrc::ui::next_tab(5, 1) == 0);
-    REQUIRE(cfrc::ui::next_tab(0, -1) == 5);
+    REQUIRE(cfrc::ui::next_tab(5, 1) == 6);
+    REQUIRE(cfrc::ui::next_tab(6, 1) == 0);
+    REQUIRE(cfrc::ui::next_tab(0, -1) == 6);
     REQUIRE(cfrc::ui::next_tab(1, -1) == 0);
+    REQUIRE(cfrc::ui::kTuiTabSession == 5);
+    REQUIRE(cfrc::ui::kTuiTabSettings == 6);
 }
 
 TEST_CASE("TUI problem and submission filters work", "[tui]") {
@@ -126,4 +129,22 @@ TEST_CASE("Tag reasons are redacted when tags are hidden", "[tui][format]") {
     REQUIRE(joined.find("binary search") == std::string::npos);
     REQUIRE(joined.find("dp") == std::string::npos);
     REQUIRE(joined.find("graphs") == std::string::npos);
+}
+
+TEST_CASE("Session snapshot diff helper finds previous snapshot for the same file", "[tui][session]") {
+    std::vector<cfrc::SessionSnapshot> snapshots(4);
+    snapshots[0].id = 1;
+    snapshots[0].file_id = 10;
+    snapshots[1].id = 2;
+    snapshots[1].file_id = 20;
+    snapshots[2].id = 3;
+    snapshots[2].file_id = 10;
+    snapshots[3].id = 4;
+    snapshots[3].file_id = 20;
+
+    REQUIRE(cfrc::ui::previous_snapshot_for_file(snapshots, 0) == -1);
+    REQUIRE(cfrc::ui::previous_snapshot_for_file(snapshots, 1) == -1);
+    REQUIRE(cfrc::ui::previous_snapshot_for_file(snapshots, 2) == 0);
+    REQUIRE(cfrc::ui::previous_snapshot_for_file(snapshots, 3) == 1);
+    REQUIRE(cfrc::ui::previous_snapshot_for_file(snapshots, 99) == -1);
 }
